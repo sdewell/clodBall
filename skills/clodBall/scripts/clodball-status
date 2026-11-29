@@ -54,19 +54,19 @@ procs() {
     }'
 }
 
-# Lines of "sender recipient title ts ball target re", tab separated, one per entry.
+# Lines of "sender recipient title ts ball target re owns", tab separated, one per entry.
 # The stamp is the text after the LAST " — " in the header. Ball and Ask follow
-# the watcher rule for who an entry is addressed to.
+# the watcher rule for who an entry is addressed to. owns lists the Owns: agents.
 entries_of() {
   awk '
-    function flush() { if (n) print sender "\t" recipient "\t" title "\t" ts "\t" ball "\t" target "\t" re }
+    function flush() { if (n) print sender "\t" recipient "\t" title "\t" ts "\t" ball "\t" target "\t" re "\t" owns }
     function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
     # Only an agent header starts an entry; a "## Findings" body heading does not.
-    /^## (claude|cx) → / {
+    /^## (claude|cx|agy) → / {
       flush(); n = 0
-      if (($2 == "claude" || $2 == "cx") && $3 == "→") {
+      if (($2 == "claude" || $2 == "cx" || $2 == "agy") && $3 == "→") {
         n = 1; sender = $2; recipient = $4; sub(/:$/, "", recipient)
-        ball = ""; target = ""; re = ""
+        ball = ""; target = ""; re = ""; owns = " "
         h = $0; sub(/^## [^ ]+ → [^ ]+ /, "", h)
         sep = " — "; off = 0; pos = 0; rest = h
         while ((i = index(rest, sep)) > 0) { pos = off + i; off = pos; rest = substr(rest, i + 1) }
@@ -77,11 +77,13 @@ entries_of() {
     }
     n && /^Ball: / && ball == "" { ball = trim(substr($0, 7)) }
     n && /^Re: / && re == "" { re = trim(substr($0, 5)) }
+    n && /^Owns: (claude|cx|agy)([^[:alnum:]]|$)/ { split(substr($0, 7), w, /[^[:alnum:]]/); owns = owns w[1] " " }
     n && /^Ask: / {
       ask = tolower(trim(substr($0, 6)))
       t = recipient
       if (ask ~ /^claude[,:]/) t = "claude"
       if (ask ~ /^cx[,:]/) t = "cx"
+      if (ask ~ /^agy[,:]/) t = "agy"
       if (ask != "" && ask !~ /^none([^[:alnum:]]|$)/) target = t
     }
     END { flush() }
@@ -101,7 +103,15 @@ echo "  readable: $readable"
 echo "  ignored: $ignored"
 
 found() { [ -e "$1" ] && echo found || echo missing; }
-echo "Skill files: claude $(found "$HOME/.claude/skills/clodBall/SKILL.md"), codex $(found "$HOME/.agents/skills/clodBall/SKILL.md") (files only; host discovery unknown)"
+echo 'Skill files (global paths only, host discovery unknown)'
+for skill_path in \
+  .claude/skills/clodBall/SKILL.md \
+  .agents/skills/clodBall/SKILL.md \
+  .gemini/config/skills/clodBall/SKILL.md \
+  .gemini/antigravity-cli/skills/clodBall/SKILL.md \
+  .gemini/skills/clodBall/SKILL.md; do
+  echo "Skill file ~/$skill_path: $(found "$HOME/$skill_path")"
+done
 tools=
 for tool in git awk tmux codex; do
   if command -v "$tool" > /dev/null 2>&1; then tools="$tools $tool ok,"; else tools="$tools $tool missing,"; fi
@@ -112,7 +122,7 @@ echo "Tools:${tools%,}"
 if psout=$(ps -A -o pid= -o args= 2> /dev/null); then ps_ok=yes; else ps_ok=no; psout=; fi
 watchers=$(procs clodball-watch)
 launchers=$(procs clodball-codex)
-for agent in claude cx; do
+for agent in claude cx agy; do
   if [ "$ps_ok" = no ]; then
     echo "Watcher $agent: unknown (process list unavailable)"
     continue
@@ -185,14 +195,14 @@ entries=
   done
 
 if [ "$readable" = no ]; then
-  printf '%s\n' 'Last entry claude: unknown' 'Last entry cx: unknown' 'Kickoff: unknown' 'Requests: unknown'
+  printf '%s\n' 'Last entry claude: unknown' 'Last entry cx: unknown' 'Last entry agy: unknown' 'Kickoff: unknown' 'Requests: unknown'
   exit 0
 fi
 printf '%s\n' "$entries" | awk -F'\t' '
-  NF { s[++n] = $1; ti[n] = $3; ts[n] = $4; ball[n] = $5; tg[n] = $6; re[n] = $7 }
+  NF { s[++n] = $1; ti[n] = $3; ts[n] = $4; ball[n] = $5; tg[n] = $6; re[n] = $7; ow[n] = $8 }
   END {
-    split("claude cx", agents, " ")
-    for (a = 1; a <= 2; a++) {
+    split("claude cx agy", agents, " ")
+    for (a = 1; a <= 3; a++) {
       last = 0
       for (i = 1; i <= n; i++) if (s[i] == agents[a]) last = i
       if (last) print "Last entry " agents[a] ": " ti[last] " " ts[last]
@@ -203,9 +213,11 @@ printf '%s\n' "$entries" | awk -F'\t' '
     print "Kickoff: " (k ? ts[k] : "none")
     count = 0
     for (i = (k ? k : 1); i <= n; i++) {
-      for (a = 1; a <= 2; a++) {
+      for (a = 1; a <= 3; a++) {
         who = agents[a]
-        if (s[i] == who || (ball[i] != who && tg[i] != who)) continue
+        # Every Owns: agent but the writer owes the kickoff a confirmation.
+        owes = (i == k && index(ow[i], " " who " "))
+        if (s[i] == who || (ball[i] != who && tg[i] != who && !owes)) continue
         cited = "no"; later = "no"
         for (j = i + 1; j <= n; j++) if (s[j] == who) { later = "yes"; if (ts[i] != "" && re[j] == ts[i]) cited = "yes" }
         print "Request for " who ": " ts[i] " " ti[i] " — cited in " who "\047s Re: " cited "; later " who " entry: " later

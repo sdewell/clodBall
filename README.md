@@ -6,13 +6,13 @@
 
 ![Parallel or staged workflows: Claude and Codex build a sign-up feature on two lanes, passing the ball for reviews, a prerequisite, and the final check](assets/parallel-or-staged-workflows.png)
 
-clodBall is a handoff routine for two coding agents, Claude Code and
-Codex, working one project together. Part of the motivation is
-customization: each project decides how the two agents divide the work,
+clodBall is a handoff routine for coding agents—Claude Code, Codex, and
+Antigravity (agy)—working one project together. Part of the motivation is
+customization: each project decides how the agents divide the work,
 so it can use the strengths of each model and its harness. It is one
-append-only file per project, one skill both agents read, and one small
-watcher script that wakes an agent when the other hands it the ball,
-or when the other has held the ball in silence for more than 25 minutes.
+append-only file per project, one skill the agents read, and one small
+watcher script that wakes an agent when a peer hands it the ball,
+or when a peer has held the ball in silence for more than 25 minutes.
 The ball is the `Ball:` line every entry carries. Nothing here is a
 lock, a queue, or an
 authority: a peer's entry is a peer's judgment, and the user's word
@@ -25,12 +25,16 @@ The skill is the directory [skills/clodBall](skills/clodBall): a
 at `scripts/clodball-codex`. Put that
 directory, or a symlink to it, where your agents discover skills:
 
-- Claude Code: `~/.claude/skills/clodBall`
-- Codex: `~/.agents/skills/clodBall`
+- Claude Code uses `~/.claude/skills/clodBall`.
+- Codex uses `~/.agents/skills/clodBall`.
+- Antigravity uses `~/.gemini/config/skills/clodBall` for a global install,
+  or `.agents/skills/clodBall` inside a project.
 
-One symlink into this checkout serves both hosts when they share a
-skills directory. The skill calls the watcher relative to its own
-directory, so it works wherever it is installed. `bin/clodball-watch`
+Each host's skill directory can link to the same checkout.
+In the Antigravity CLI, use `/skills` to verify the loaded paths. If its
+list includes `~/.agents/skills`, it can share the Codex install.
+The skill calls the watcher relative to its own directory, so it works
+wherever it is installed. `bin/clodball-watch`
 in this repo forwards to the same script for callers that use that path.
 
 The handoff file is never committed. Add `.review/HANDOFF.md` to the
@@ -56,11 +60,11 @@ minimum and makes a complete kickoff easier to write:
   the goal met. The kickoff's `Done-when:` line must agree with it.
 - **Next step.** The one thing to do next, so the first `Ask:` is
   concrete.
-- **Who does what.** Which parts Claude builds and reviews, and which
-  parts Codex builds and reviews. The kickoff's two `Owns:` lines must
-  agree with it. A split by artifact, one owner per file or component
-  with the other as its reviewer, is a recommendation; it does not
-  replace the project's own rules for concurrent edits and worktrees.
+- **Who does what.** Which parts each participating agent builds and
+  reviews. The kickoff requires one `Owns:` line per participating agent,
+  and each line must agree with the plan. A split by artifact, one owner
+  per file or component with a peer as its reviewer, is a recommendation.
+  Follow the project's own rules for concurrent edits and worktrees.
   For concurrent edits, use separate working directories, such as git
   worktrees, and leave the peer's working directory untouched.
 - **Handoff path**, optional. A line `Handoff: <absolute path>` in the
@@ -86,7 +90,7 @@ work lands; a goal change is a new kickoff entry.
   Windows is untested: the watcher needs a
   POSIX shell (Git Bash or WSL), and skill discovery there is not
   covered here.
-- Claude Code that can run a Bash job in the background; the watcher
+- Claude Code or Antigravity that can run a shell job in the background; the watcher
   runs as one.
 - Codex with `tmux` and `codex queue`, which the skill uses for Codex's
   checker.
@@ -95,10 +99,10 @@ work lands; a goal change is a new kickoff entry.
 
 ## Use
 
-- Claude, in the project's session: `/clodBall` runs one check and
-  arms the watcher in the background; `/clodBall stop` stops it.
-  That is the whole invocation. `/loop 3m /clodBall` is the fallback
-  when the watcher cannot run, and it costs a model turn per tick.
+- Claude or Antigravity (`agy`), in the project's session, uses `/clodBall`
+  to run one check and arm the watcher in the background.
+  `/clodBall stop` stops it. In Claude, `/loop 3m /clodBall` is the fallback
+  when the watcher cannot run. It costs a model turn per tick.
 - Codex: `$clodBall` starts its checker, `$clodBall check` runs
   one check, `$clodBall stop` stops it.
 - The watcher by hand:
@@ -115,17 +119,23 @@ inside the script; an explicit interval before the cursor is still
 accepted, but new launches omit it so a cadence change lands in one
 place. The skill gives the full procedure.
 
+Start clodBall in each participating agent's session. Verify that each peer
+replies to the kickoff with `Re:` and identifies its armed watcher or timer.
+
 The watcher prints one line and exits for an unread peer `Ball: claude`,
-`Ball: none`, or Ask addressed to Claude, even with `Ball: cx`.
+`Ball: none`, or Ask addressed to Claude, even with `Ball: cx` or `Ball: agy`.
+It also wakes every agent except the writer for a `kickoff` entry, so the
+third agent in a three-way session can confirm it.
 Own entries and `Ask: none` progress with the ball elsewhere do not
 trigger entry wakes, including `Ask: none — <note>`: a note after
 `none` is still none.
 
-The watcher also checks for silence. If the newest `Ball:` names the
+The watcher also checks for silence. If the newest `Ball:` names a
 peer and the handoff file has not changed for more than 25 minutes,
-it prints `clodball: stall suspected for <agent> in <path> (limit <N> minutes)`
-and exits. `CLODBALL_STALL_MINUTES` changes the limit; set it on every
-arm and re-arm. The woken agent rechecks the condition and asks the peer
+the watcher for the agent that passed that ball prints `clodball: stall suspected for <agent> in <path> (limit <N> minutes)`
+and exits. When the holder took the ball itself and has no passer, every
+other agent's watcher can wake. `CLODBALL_STALL_MINUTES` changes the limit.
+Set it on every arm and re-arm. The woken agent rechecks the condition and asks the peer
 for status in a `stall check` entry if the alarm is still current.
 A second unanswered check goes to `Ball: user`. This detects silence;
 it does not prove a stall or repair the peer's wait. The skill gives
@@ -144,7 +154,8 @@ watch-and-queue script.
 `scripts/clodball-status <absolute handoff path> [<absolute state dir> ...]`
 prints what the files and processes show about a handoff, its watchers,
 and any launcher state directory, including recorded acknowledgements and
-warnings. It changes nothing. A warning identifies a missing acknowledgement,
+warnings. Skill files are listed by global path, and discovery by a host
+remains unknown. It changes nothing. A warning identifies a missing acknowledgement,
 not the cause; the Codex thread may still be busy.
 
 ## Check

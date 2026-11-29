@@ -70,6 +70,7 @@ live() {
   [ "$run_code" -eq 0 ] || fail "live run exited $run_code"
   has 'Watcher claude: running pid 101 cursor 12'
   has 'Watcher cx: none running'
+  has 'Watcher agy: none running'
   lacks 'Duplicate:'
   lacks '102'
   echo 'ok: a running watcher is reported once; a shell wrapper that merely mentions it is not a watcher'
@@ -111,6 +112,7 @@ ps_failed() {
   [ "$run_code" -eq 0 ] || fail "ps-failed run exited $run_code"
   has 'Watcher claude: unknown (process list unavailable)'
   has 'Watcher cx: unknown (process list unavailable)'
+  has 'Watcher agy: unknown (process list unavailable)'
   has '  live launcher: unknown (process list unavailable)'
   lacks 'none running'
   lacks 'stale'
@@ -196,15 +198,45 @@ missing_evidence() {
   has '  readable: no'
   has 'Watcher claude: none running'
   has 'Watcher cx: none running'
-  has 'Skill files: claude missing, codex missing (files only; host discovery unknown)'
+  has 'Watcher agy: none running'
+  has 'Skill files (global paths only, host discovery unknown)'
+  has 'Skill file ~/.claude/skills/clodBall/SKILL.md: missing'
+  has 'Skill file ~/.agents/skills/clodBall/SKILL.md: missing'
+  has 'Skill file ~/.gemini/config/skills/clodBall/SKILL.md: missing'
   has 'Requests: unknown'
   has 'Kickoff: unknown'
   lacks 'Requests: none'
   mkdir -p "$home/.claude/skills/clodBall"
   : > "$home/.claude/skills/clodBall/SKILL.md"
   run_status "$handoff"
-  has 'Skill files: claude found, codex missing (files only; host discovery unknown)'
+  has 'Skill file ~/.claude/skills/clodBall/SKILL.md: found'
   echo 'ok: a missing handoff and no other evidence still produce a full report with exit 0'
+}
+
+skill_installs() {
+  fixture skill-installs
+  mkdir -p "$home/.agents/skills/clodBall"
+  : > "$home/.agents/skills/clodBall/SKILL.md"
+  run_status "$handoff"
+  has 'Skill file ~/.agents/skills/clodBall/SKILL.md: found'
+  has 'Skill file ~/.gemini/config/skills/clodBall/SKILL.md: missing'
+  lacks 'agy missing'
+  mkdir -p "$home/.gemini/config/skills/clodBall"
+  : > "$home/.gemini/config/skills/clodBall/SKILL.md"
+  run_status "$handoff"
+  has 'Skill file ~/.agents/skills/clodBall/SKILL.md: found'
+  has 'Skill file ~/.gemini/config/skills/clodBall/SKILL.md: found'
+  rm "$home/.agents/skills/clodBall/SKILL.md"
+  run_status "$handoff"
+  has 'Skill file ~/.agents/skills/clodBall/SKILL.md: missing'
+  has 'Skill file ~/.gemini/config/skills/clodBall/SKILL.md: found'
+  mkdir -p "$home/.gemini/antigravity-cli/skills/clodBall" "$home/.gemini/skills/clodBall"
+  : > "$home/.gemini/antigravity-cli/skills/clodBall/SKILL.md"
+  : > "$home/.gemini/skills/clodBall/SKILL.md"
+  run_status "$handoff"
+  has 'Skill file ~/.gemini/antigravity-cli/skills/clodBall/SKILL.md: found'
+  has 'Skill file ~/.gemini/skills/clodBall/SKILL.md: found'
+  echo 'ok: skill file reports identify each global path without inferring host discovery'
 }
 
 requests() {
@@ -219,6 +251,8 @@ requests() {
     printf '## claude → cx: unrelated — 2026-03-01T11:10:00Z\n\nAsk: none\nBall: none\n\n'
     printf '## cx → claude: review three — 2026-03-01T12:00:00Z\n\n## Findings\n\nAsk: Claude, inspect the findings\nBall: claude\n\n'
     printf '## cx → claude: unstamped\n\nBall: claude\n\n'
+    printf '## claude → agy: agy ask — 2026-03-01T12:30:00Z\n\nAsk: Agy, check status\nBall: agy\n\n'
+    printf '## agy → claude: agy done — 2026-03-01T12:40:00Z\n\nAsk: none\nBall: none\nRe: 2026-03-01T12:30:00Z\n\n'
     printf '## claude → cx: plain — 2026-03-01T13:00:00Z\n\nAsk: none\nBall: none\n'
   } >> "$handoff"
   run_status "$handoff"
@@ -227,13 +261,29 @@ requests() {
   has 'Request for claude:  unstamped — cited in claude'"'"'s Re: no; later claude entry: yes'
   has 'Request for claude: 2026-03-01T10:00:00Z review one — cited in claude'"'"'s Re: yes; later claude entry: yes'
   has 'Request for claude: 2026-03-01T11:00:00Z review two — cited in claude'"'"'s Re: no; later claude entry: yes'
+  has 'Request for agy: 2026-03-01T12:30:00Z agy ask — cited in agy'"'"'s Re: yes; later agy entry: yes'
   has 'Last entry claude: plain 2026-03-01T13:00:00Z'
   has 'Last entry cx: unstamped '
+  has 'Last entry agy: agy done 2026-03-01T12:40:00Z'
   lacks 'stale thing'
   lacks 'Request for cx:'
   lacks 'Requests: none'
   for word in resolved answered unread; do lacks "$word"; done
   echo 'ok: requests since the real kickoff report citation and later-entry facts; "kickoff — confirmed" is not the kickoff'
+}
+
+kickoff_owners() {
+  # Every Owns: agent except the writer owes the kickoff a confirmation.
+  fixture kickoff-owners
+  {
+    printf '## claude → cx: kickoff — 2026-03-01T09:00:00Z\n\nOwns: claude — a\nOwns: cx — b\nOwns: agy — c\nAsk: Cx, start\nBall: cx\n\n'
+    printf '## cx → claude: kickoff — confirmed — 2026-03-01T09:05:00Z\n\nAsk: none\nBall: cx\nRe: 2026-03-01T09:00:00Z\n\n'
+  } >> "$handoff"
+  run_status "$handoff"
+  has 'Request for cx: 2026-03-01T09:00:00Z kickoff — cited in cx'"'"'s Re: yes; later cx entry: yes'
+  has 'Request for agy: 2026-03-01T09:00:00Z kickoff — cited in agy'"'"'s Re: no; later agy entry: no'
+  lacks 'Request for claude:'
+  echo 'ok: each Owns: agent other than the writer is listed as owing the kickoff a confirmation'
 }
 
 read_only() {
@@ -276,9 +326,11 @@ case "${1:-all}" in
   uncertain) uncertain ;;
   acknowledgements) acknowledgements ;;
   missing) missing_evidence ;;
+  skill-installs) skill_installs ;;
   requests) requests ;;
+  kickoff-owners) kickoff_owners ;;
   read-only) read_only ;;
   bad-args) bad_args ;;
-  all) live; duplicate; stale; live_launcher; ps_failed; queued; uncertain; acknowledgements; missing_evidence; requests; read_only; bad_args ;;
+  all) live; duplicate; stale; live_launcher; ps_failed; queued; uncertain; acknowledgements; missing_evidence; skill_installs; requests; kickoff_owners; read_only; bad_args ;;
   *) fail "unknown test: $1" ;;
 esac

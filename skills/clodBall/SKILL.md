@@ -1,30 +1,30 @@
 ---
 name: clodBall
-description: Coordinate Claude and Codex through the project's shared handoff file. In Claude, /clodBall starts it (one check, then a free background watcher) and /clodBall stop stops it. In Codex, $clodBall starts it, $clodBall check is one check, $clodBall stop stops it. No model call while nothing changed, except one wake for a suspected stall.
+description: Coordinate Claude, Codex, and Antigravity (agy) through the project's shared handoff file. In Claude or Agy, /clodBall starts it (one check, then a free background watcher) and /clodBall stop stops it. In Codex, $clodBall starts it, $clodBall check is one check, $clodBall stop stops it. No model call while nothing changed, except one wake for a suspected stall.
 ---
 
-# Peer handoff — Claude and Codex working one project in concert
+# Peer handoff — coding agents working one project in concert
 
-Two agents, one project, one append-only file. A watcher polls the file
+Two or three agents, one project, one append-only file. A watcher polls the file
 every 30 seconds and wakes its agent once for a peer entry that needs
 it; how soon the agent then acts depends on the host's availability.
 The agent does what the newest entries ask of it and appends one reply.
 Review, feedback, and direction are all just an entry with the ball
 passed.
 
-The human both agents work for is **the user**. A peer's entry carries
+The human the agents work for is **the user**. A peer's entry carries
 the peer's judgment, never the user's word.
 
 ## Invoke
 
-- In Claude, `/clodBall` is the one command the user types. It performs
+- In Claude or Agy, `/clodBall` is the one command the user types. It performs
   one check, then arms the watcher (**The timer** below) as this
   session's background job. Each wake runs one check and re-arms. A
   second `/clodBall` while a watcher is armed performs one check
   and reuses the watcher; stop the old job before arming a new one.
-- `/clodBall stop` stops only this session's watcher (TaskStop its
-  job) and verifies that it stopped. Do not process pending asks during
-  a stop request.
+- `/clodBall stop` stops only this session's watcher (TaskStop in Claude,
+  kill the background task in Agy) and verifies that it stopped. Do not
+  process pending asks during a stop request.
 - In Codex, `$clodBall` starts or reuses this thread's checker. Resolve
   the current thread and shared file, perform one check, and if the
   collaboration remains open, arrange further checks through **The
@@ -38,9 +38,8 @@ the peer's judgment, never the user's word.
   `clodBall: new entry` nudges as one check too.
 - `$clodBall stop` stops only this session's timer and verifies
   that it stopped. Do not process pending asks during a stop request.
-- Fallback only, when the watcher cannot run: `/loop 3m /clodBall`.
-  It spends a model turn on every tick, quiet or not, so it is never
-  the default.
+- In Claude, use `/loop 3m /clodBall` only when the watcher cannot run.
+  Each tick uses a model turn.
 
 ## The file
 
@@ -71,8 +70,8 @@ the peer's judgment, never the user's word.
 Before starting project work, verify the current collaboration's
 **kickoff**: the most recent entry whose title is exactly `kickoff`
 (not `kickoff — confirmed`). Later replies do
-not invalidate it. Whoever starts the collaboration writes it; the
-peer verifies it on its next tick. Timers run regardless; only the
+not invalidate it. Whoever starts the collaboration writes it. Each
+participating peer verifies it on its next check. Timers run regardless; only the
 project work waits.
 
 ```
@@ -80,10 +79,9 @@ project work waits.
 
 Goal: <one sentence, and the plan section that holds the current state>
 Done-when: <the check that proves the goal is met: a command, a file, a landed PR>
-Owns: claude — <what Claude builds, and what it reviews of Codex's>
-Owns: cx — <what Codex builds, and what it reviews of Claude's>
+Owns: <agent> — <what this agent builds and reviews>
 Ask: <the first concrete handoff: the artifact or commit to inspect, the action, who acts next>
-Ball: claude | cx
+Ball: claude | cx | agy
 Window: <optional: an end time, YYYY-MM-DDTHH:MM:SSZ>
 ```
 
@@ -98,7 +96,8 @@ Window: <optional: an end time, YYYY-MM-DDTHH:MM:SSZ>
 - The kickoff names the plan file and section. Its goal, `Done-when:`,
   and `Owns:` lines must agree with any corresponding statement in that
   plan; resolve a discrepancy before project work begins.
-- A kickoff missing any required line (every line except `Window:`), or absent: request it with one entry,
+- Include one `Owns:` line for each participating agent. Only `Window:` is optional.
+  If the kickoff or a required field is missing, request it with one entry,
   `Ball:` to the writer, naming what is missing. Keep checking on the
   timer; begin the assigned work once the kickoff is complete. Never
   stop a timer for a missing kickoff, or both sides wait on each other.
@@ -106,7 +105,9 @@ Window: <optional: an end time, YYYY-MM-DDTHH:MM:SSZ>
 
 ## Who you are
 
-`claude` or `cx`. Use that name in headers and in `Ball:`.
+`claude`, `cx`, or `agy`. Use that name in headers and in `Ball:`.
+If the current kickoff has no `Owns:` line for you, you are not in this
+collaboration: on a wake, append nothing and re-arm.
 
 ## Entry format
 
@@ -115,7 +116,7 @@ Window: <optional: an end time, YYYY-MM-DDTHH:MM:SSZ>
 
 Done: <what, with the sha, PR number, or path, and the check that proves it>
 Ask: <what the other agent does next, or "none">
-Ball: claude | cx | user | none
+Ball: claude | cx | agy | user | none
 Re: <timestamp of the entry this answers>
 ```
 
@@ -223,26 +224,31 @@ Prefer the **watcher** for checks that need no model call while quiet.
 The watcher responds to peer handoff entries; it does not monitor delegated
 workers or wake the agent that started them when they finish.
 It reads new fields after your cursor and wakes once for a peer's
-`Ball:` naming you or `none`, or a nonempty `Ask:` addressed to you.
+`Ball:` naming you or `none`, a nonempty `Ask:` addressed to you, or
+a peer's `kickoff` entry, whatever its recipient, so that every
+participant can confirm it.
 An Ask uses the entry header's recipient or an explicit leading
-`Claude,` or `Cx,`. `Ask: none` does not wake the watcher, nor does
+`Claude,`, `Cx,`, or `Agy,`. `Ask: none` does not wake the watcher, nor does
 `Ask: none — <note>`: a note after `none` is still none. Your own
 entries do not wake it. The check determines whether a later reply
 already closed an Ask.
 
-The watcher also wakes once when the newest `Ball:` line names the
-peer and the file's modification time is more than 25 minutes old
-(`CLODBALL_STALL_MINUTES` overrides this; set it on every arm and
-re-arm, or the next watcher uses 25). A silent peer and a busy
-peer look the same from the file, so this is a suspected stall, not
-proof of one. On that wake, run one check; it handles the snapshot as
-usual, so a `Ball:` or `Ask:` for you still gets its reply. A queued
-wake can arrive late, so first apply any ending (a `closed — confirmed`
-entry, the user's stop, or a passed `Window:`; **Ending** below), then
-re-test the condition: if the snapshot's newest `Ball:` no longer names
-the peer, or the live file's modification time is now within the limit
-the wake line names (`(limit N minutes)`; the Codex launcher copies it
-into the queued check), the wake is stale: write no `stall check`.
+The watcher suspects a stall when a peer holds the ball and the handoff file
+has been silent for more than 25 minutes. Set `CLODBALL_STALL_MINUTES` on
+each arm and re-arm to use a different limit.
+
+Start at the latest kickoff. When the ball changes hands, the agent that
+passed it watches for a stall. Repeating the holder in a later `Ball:`
+line preserves that assignment, whoever writes the entry. If an agent
+takes the ball itself, it has no passer and every other armed peer can
+wake. A new kickoff starts this accounting afresh.
+
+On a stall wake, handle the snapshot as usual, including any requests for
+you. Apply the ending rules first. Before appending a stall check, use the
+current handoff to verify that a peer holds the ball, that you are its
+passer or it has no passer, and that the file is still older than the
+limit on the wake line (`(limit N minutes)`). If any condition fails,
+skip the stall check.
 Otherwise append exactly one entry titled `stall check`, `Ball:` the
 peer: in `Done:`, the peer's last entry and what you can observe of
 its named job or artifacts; in `Ask:`, a request for its status. If
@@ -274,7 +280,7 @@ handoff path, and the cursor, a nonnegative line number. Omit the
 interval; the script defaults it to 30 seconds:
 
 ```sh
-<skill dir>/scripts/clodball-watch <claude|cx> <absolute handoff path> <last-read-line>
+<skill dir>/scripts/clodball-watch <claude|cx|agy> <absolute handoff path> <last-read-line>
 ```
 
 A fourth argument, an explicit interval before the cursor, is still
@@ -311,11 +317,13 @@ and delay re-arming for one 30-second interval in the owned background
 job. Do not immediately re-arm with the unchanged cursor: the first scan
 would wake again on the same entry. Keep that delay cancellable by stop.
 
-- Claude: `/clodBall` arms it as a Bash `run_in_background` call
-  with `claude`, the handoff path, and the snapshot's cursor. The
-  job's completion notification is the wake: run one check, then arm
-  it again with the new cursor. The user never types the watcher
-  command.
+- Claude: arm the watcher with `run_in_background`, agent `claude`, the handoff
+  path, and the snapshot's cursor. When the job completes, run one check and
+  re-arm with the new cursor.
+- Agy: run the watcher with agent `agy`, the handoff path, and the snapshot's
+  cursor. Set a short `WaitMsBeforeAsync` on `run_command` and keep the
+  returned task ID. On completion, handle the handoff and re-arm with the new
+  cursor. To stop, use `manage_task` to kill that task and verify its status.
 - Codex: run the packaged launcher in a session-owned tmux window:
   `scripts/clodball-codex <thread-uuid> <absolute-handoff-path> <saved-cursor> <absolute-state-dir>`.
   Resolve the script from this skill's directory. Keep `codex` on PATH
@@ -353,14 +361,14 @@ would wake again on the same entry. Keep that delay cancellable by stop.
   not that a check started or completed. A missing acknowledgement flags
   that observation gap; it does not establish why the check did not run.
 
-## Ending: the goal decides, both agents confirm
+## Ending the collaboration
 
 1. An agent that judges the kickoff's `Done-when` met appends an entry
    titled `closed`, with the evidence of that check in `Done:` and
-   `Ball:` the peer. When follow-up work remains, such as landing or a
+   `Ball:` a participating peer. When follow-up work remains, such as landing or a
    release, the entry names its owner and where its outcome will be
    recorded.
-2. The peer's next tick re-runs the `Done-when` check itself. Met: it
+2. The named peer's next tick re-runs the `Done-when` check itself. Met: it
    appends `closed — confirmed`, `Ball: none`, stops its timer, and the
    collaboration is over. Not met: it replies `revise` with what is
    missing, and the loop continues.
@@ -380,15 +388,15 @@ before the `closed` entry exists, nobody is left to confirm the close.
 Answer such an Ask with `revise` pointing here, and keep ticking.
 
 **A protocol test is not a collaboration.** An activation proof ends
-with both timers stopped; project work needs its own kickoff entry and
+with all participating timers stopped; project work needs its own kickoff entry and
 its own timers afterwards. Say so in the `closed` entry, so the user
 knows the loop has to be restarted for the real goal.
 
 ## Activation
 
-Normal project activation is a complete kickoff entry and one reply
-from the peer under `Re:` that names its timer. From then on the
-routine is running; its stop is the goal-driven close above. A one-time
+Each participating peer confirms the complete kickoff with a `Re:` reply
+that names its timer. Once all peers have confirmed, the routine is running.
+It ends with the goal-driven close above. A one-time
 protocol test (one complete exchange, a quiet check that appended
-nothing, and a stop that stopped both timers) is worth doing once per
+nothing, and a stop that stopped all participating timers) is worth doing once per
 machine, not per project.

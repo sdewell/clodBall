@@ -1,7 +1,7 @@
 #!/bin/sh
 # clodball-watch: wake once when a peer entry needs an agent.
 #
-# Usage: clodball-watch <claude|cx> <absolute handoff path> [<interval-seconds>] <last-read-line>
+# Usage: clodball-watch <claude|cx|agy> <absolute handoff path> [<interval-seconds>] <last-read-line>
 #
 # The interval defaults to 30 seconds when omitted, so a
 # cadence change lands here once and reaches every caller at its next re-arm;
@@ -9,9 +9,9 @@
 # last-read-line is the newline count of the snapshot the caller handled.
 # The caller treats one stdout line as "run one check". The file is read-only.
 # The line is "clodball: new entry for <agent> in <path>" for an unread peer entry,
-# or "clodball: stall suspected for <agent> in <path> (limit <N> minutes)" when the peer holds the
-# ball and the file has not changed for CLODBALL_STALL_MINUTES (default 25,
-# a positive integer).
+# or "clodball: stall suspected for <agent> in <path> (limit <N> minutes)" when a peer holds the
+# ball (handed to that peer by <agent> for its current hold) and the file has not
+# changed for CLODBALL_STALL_MINUTES (default 25, a positive integer).
 # Exit 2 means invalid arguments, a missing file, or a failed poll.
 set -u
 
@@ -26,8 +26,8 @@ case "$#" in
 esac
 
 case "$agent" in
-  claude|cx) ;;
-  *) echo "clodball-watch: agent must be claude or cx, got '$agent'" >&2; exit 2 ;;
+  claude|cx|agy) ;;
+  *) echo "clodball-watch: agent must be claude, cx, or agy, got '$agent'" >&2; exit 2 ;;
 esac
 case "$interval" in
   ''|*[!0-9]*) echo 'clodball-watch: interval must be a positive integer' >&2; exit 2 ;;
@@ -42,10 +42,6 @@ esac
 case "$cursor" in
   ''|*[!0-9]*) echo 'clodball-watch: last-read-line must be a nonnegative integer' >&2; exit 2 ;;
 esac
-case "$agent" in
-  claude) peer=cx ;;
-  *) peer=claude ;;
-esac
 if [ ! -f "$file" ]; then
   echo "clodball-watch: no such file: $file" >&2
   exit 2
@@ -54,16 +50,18 @@ fi
 pending() {
   # Read older headers too: the cursor can fall between an entry header and Ask.
   awk -v agent="$agent" -v cursor="$cursor" '
-    /^## (claude|cx) → / {
+    /^## (claude|cx|agy) → / {
       sender = ""
       recipient = ""
-      if (($2 == "claude" || $2 == "cx") && $3 == "→") {
+      if (($2 == "claude" || $2 == "cx" || $2 == "agy") && $3 == "→") {
         sender = $2
         recipient = $4
         sub(/:$/, "", recipient)
       }
     }
     NR > cursor && sender != "" && sender != agent {
+      # Every participant confirms a kickoff, whoever it is addressed to.
+      if ($0 ~ /^## [^ ]+ → [^ ]+: kickoff( — [^ ]+)?[[:space:]]*$/) found = 1
       if ($0 == "Ball: " agent || $0 == "Ball: none") found = 1
       if ($0 ~ /^Ask: /) {
         ask = substr($0, 6)
@@ -73,6 +71,7 @@ pending() {
         target = recipient
         if (ask ~ /^claude[,:]/) target = "claude"
         if (ask ~ /^cx[,:]/) target = "cx"
+        if (ask ~ /^agy[,:]/) target = "agy"
         # "none" alone, or "none" followed by a note ("none — ...", "none, ...").
         if (ask != "" && ask !~ /^none([^[:alnum:]]|$)/ && target == agent) found = 1
       }
@@ -85,21 +84,39 @@ pending() {
 }
 
 # The last Ball: under a valid entry header, anywhere in the file, names the
-# holder. The file's mtime is used deliberately: the woken agent must append a
-# stall-check entry, which refreshes mtime, so the alarm repeats only after
-# another full silent period. No state file.
+# holder. Only the passer wakes on a stall: the agent whose entry moved the
+# ball to the holder for this hold. Entries that repeat the holder preserve
+# the passer, and a kickoff starts a new hold. With no passer (the holder took
+# the ball itself), every other agent wakes. The file's mtime is used deliberately: the woken agent
+# must append a stall-check entry, which refreshes mtime, so the alarm repeats
+# only after another full silent period. No state file.
 stalled() {
   # Age first, so the scan runs only past the limit. -H ages a symlinked
   # handoff by its target, the file awk reads. A failed age query is a
   # failed poll, not "no stall".
   aged=$(find -H "$file" -mmin +"$stall_minutes") || return 2
   [ -n "$aged" ] || return 1
-  holder=$(awk '
-    /^## (claude|cx) → / { valid = ($2 == "claude" || $2 == "cx") && $3 == "→" }
-    valid && /^Ball: / { holder = substr($0, 7); sub(/[[:space:]]+$/, "", holder) }
-    END { print holder }
-  ' "$file") || return 2
-  [ "$holder" = "$peer" ]
+  awk -v agent="$agent" '
+    /^## (claude|cx|agy) → / {
+      valid = ($2 == "claude" || $2 == "cx" || $2 == "agy") && $3 == "→"
+      cur_sender = valid ? $2 : ""
+      # A longer title such as "kickoff — confirmed" keeps the current hold.
+      if ($0 ~ /^## (claude|cx|agy) → [^ ]+: kickoff( — [^ ]+)?[[:space:]]*$/) {
+        holder = ""
+        passer = ""
+      }
+    }
+    valid && /^Ball: / {
+      next_holder = substr($0, 7)
+      sub(/[[:space:]]+$/, "", next_holder)
+      if (next_holder != holder) passer = cur_sender != next_holder ? cur_sender : ""
+      holder = next_holder
+    }
+    END {
+      is_peer = (holder == "claude" || holder == "cx" || holder == "agy") && holder != agent
+      exit (is_peer && (passer == "" || passer == agent)) ? 0 : 1
+    }
+  ' "$file"
 }
 
 while :; do

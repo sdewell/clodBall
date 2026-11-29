@@ -103,6 +103,11 @@ baseline() {
   sleep 1
   printf '\n## claude → cx: closed — confirmed — 2026-01-01T00:15Z\n\nBall: none\n' >> "$f"
   wake 'Ball: none did not wake cx' cx
+  cursor=$(wc -l < "$f" | tr -d ' ')
+  start agy
+  sleep 1
+  printf '\n## cx → agy: handoff — 2026-01-01T00:20Z\n\nBall: agy\n' >> "$f"
+  wake 'Ball: agy did not wake agy' agy
   echo 'ok: Ball handoffs and closure wake once; irrelevant progress stays quiet; bad agent/file refused'
 }
 
@@ -124,7 +129,42 @@ asks() {
   quiet 'own Ball: claude or Ball: none'
   printf '\n## cx → claude: inspect again — 2026-01-01T00:30Z\n\nAsk: Inspect the next contract\nBall: cx\n' >> "$f"
   wake 'Ask addressed by entry header was missed' claude
-  echo 'ok: peer Ask addressed to Claude wakes with Ball: cx; own entries and Ask: none stay quiet'
+  cursor=$(wc -l < "$f" | tr -d ' ')
+  start agy
+  printf '\n## claude → cx: cross ask — 2026-01-01T00:35Z\n\nAsk: Agy, verify the third lane\nBall: claude\n' >> "$f"
+  wake 'Ask addressed to Agy with Ball: claude was missed' agy
+  start cx
+  quiet 'header recipient when an explicit prefix addresses Agy'
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=
+  echo 'ok: addressed peer Asks wake once; explicit prefixes override headers; own entries and Ask: none stay quiet'
+}
+
+kickoff() {
+  # A kickoff addressed to one peer must still reach the third, which has to confirm it.
+  fixture
+  start agy
+  sleep 1
+  printf '\n## claude → cx: kickoff — confirmed — 2026-01-01T00:05Z\n\nAsk: Cx, start\nBall: cx\n' >> "$f"
+  quiet 'a kickoff — confirmed entry for another peer'
+  printf '\n## claude → cx: kickoff — 2026-01-01T00:10Z\n\nAsk: Cx, start\nBall: cx\n' >> "$f"
+  wake 'a kickoff addressed to cx did not wake agy' agy
+  # clodball-status counts an unstamped or trailing-space kickoff; so must the watcher.
+  for header in '## claude → cx: kickoff' '## claude → cx: kickoff — 2026-01-01T00:12Z '; do
+    cursor=$(wc -l < "$f" | tr -d ' ')
+    start agy
+    printf '\n%s\n\nAsk: Cx, start\nBall: cx\n' "$header" >> "$f"
+    wake "kickoff header [$header] did not wake agy" agy
+  done
+  cursor=$(wc -l < "$f" | tr -d ' ')
+  start claude
+  printf '\n## claude → cx: kickoff — 2026-01-01T00:15Z\n\nAsk: Cx, start\nBall: cx\n' >> "$f"
+  quiet 'own kickoff'
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=
+  echo 'ok: a kickoff wakes every other agent once; its writer and kickoff — confirmed stay quiet'
 }
 
 rearm() {
@@ -229,6 +269,43 @@ stall_file() {
   touch -t 202001010000 "$f"
 }
 
+stall_routing() {
+  # A self-take starts a new hold after the ball was elsewhere. The passer
+  # from an earlier hold cannot suppress the other peer's fallback alarm.
+  stall_file '\n## claude → cx: handed off — 2026-01-01T00:02Z\n\nBall: cx\n\n## cx → agy: needs a decision — 2026-01-01T00:05Z\n\nBall: user\n\n## cx → agy: resumed — 2026-01-01T00:10Z\n\nAsk: none\nBall: cx\n'
+  start agy
+  wake 'a passer from an earlier hold suppressed the no-passer fallback' agy "clodball: stall suspected for agy in $f (limit 25 minutes)"
+  echo 'ok: taking the ball after an interlude clears the passer for an earlier hold'
+
+  # A new collaboration can keep the same holder while changing its peers.
+  # Its kickoff must discard the earlier collaboration's passer.
+  stall_file '\n## agy → cx: old collaboration — 2026-01-01T00:02Z\n\nBall: cx\n\n## cx → claude: kickoff — 2026-01-01T00:05Z\n\nAsk: none\nBall: cx\n'
+  start claude
+  wake 'a new kickoff inherited a passer from the earlier collaboration' claude "clodball: stall suspected for claude in $f (limit 25 minutes)"
+  echo 'ok: a kickoff clears the previous passer even with the same holder'
+
+  # Without a passer, both non-holders remain eligible for the documented
+  # fallback. This includes a kickoff whose writer takes its own ball.
+  stall_file '\n## claude → cx: kickoff — 2026-01-01T00:02Z\n\nBall: claude\n'
+  for agent in cx agy; do
+    start "$agent"
+    wake 'a self-taken ball suppressed the fallback alarm for a peer' "$agent" "clodball: stall suspected for $agent in $f (limit 25 minutes)"
+  done
+  echo 'ok: with no passer, each non-holder can raise the stall alarm'
+}
+
+stall_bystander() {
+  stall_file '\n## claude → cx: handed off — 2026-01-01T00:02Z\n\nBall: cx\n\n## agy → claude: kickoff — confirmed — 2026-01-01T00:05Z\n\nAsk: none\nBall: cx\n'
+  start claude
+  wake 'a bystander repeating the holder took over the alarm for the passer' claude "clodball: stall suspected for claude in $f (limit 25 minutes)"
+  start agy
+  quiet 'bystander repeating the current holder'
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=
+  echo 'ok: a bystander repeating the holder preserves the alarm for the passer'
+}
+
 stall() {
   stall_file '\n## claude → cx: handed off — 2026-01-01T00:05Z\n\nBall: cx\n'
   start claude
@@ -302,6 +379,23 @@ stall() {
   wake 'old file held by claude did not raise a stall for cx' cx "clodball: stall suspected for cx in $f (limit 25 minutes)"
   echo 'ok: the stall wake works for cx as well'
 
+  # Three-way stall: only the agent that passed the ball to the silent holder wakes.
+  stall_file '\n## claude → cx: first — 2026-01-01T00:02Z\n\nBall: agy\n\n## agy → cx: handed to cx — 2026-01-01T00:05Z\n\nBall: cx\n'
+  start claude
+  quiet 'third agent who did not pass the last Ball to cx'
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=
+  start agy
+  wake 'the passer (agy) did not get a stall wake for cx' agy "clodball: stall suspected for agy in $f (limit 25 minutes)"
+  echo 'ok: in three-way handoffs only the agent that passed the ball wakes on a stall'
+
+  # A holder that keeps the ball in its own entry, then goes silent, still alarms its passer.
+  stall_file '\n## claude → cx: kickoff — 2026-01-01T00:02Z\n\nBall: cx\n\n## cx → claude: working on it — 2026-01-01T00:05Z\n\nAsk: none\nBall: cx\n'
+  start claude
+  wake 'holder that kept its own ball did not raise a stall for its passer' claude "clodball: stall suspected for claude in $f (limit 25 minutes)"
+  echo 'ok: a silent holder that kept the ball still wakes the agent that passed it'
+
   for holder in claude user none; do
     stall_file "\\n## cx → claude: handed over — 2026-01-01T00:05Z\\n\\nBall: $holder\\n"
     start claude
@@ -351,16 +445,19 @@ stall() {
 }
 
 case "${1:-all}" in
+  stall-routing) stall_routing ;;
+  stall-bystander) stall_bystander ;;
   stall) stall ;;
   baseline) baseline ;;
   asks) asks ;;
+  kickoff) kickoff ;;
   rearm) rearm ;;
   headings) headings ;;
   defaults) defaults ;;
   output) output ;;
   wrapper) wrapper ;;
   all)
-    groups='baseline asks rearm headings defaults output wrapper stall'
+    groups='baseline asks kickoff rearm headings defaults output wrapper stall stall-routing stall-bystander'
     children=
     for group in $groups; do
       sh "$here/$(basename "$0")" "$group" > "$tmp/$group.log" 2>&1 &
