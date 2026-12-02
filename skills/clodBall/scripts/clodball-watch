@@ -62,7 +62,12 @@ pending() {
     NR > cursor && sender != "" && sender != agent {
       # Every participant confirms a kickoff, whoever it is addressed to.
       if ($0 ~ /^## [^ ]+ → [^ ]+: kickoff( — [^ ]+)?[[:space:]]*$/) found = 1
-      if ($0 == "Ball: " agent || $0 == "Ball: none") found = 1
+      if ($0 ~ /^Ball: /) {
+        ball = substr($0, 7)
+        sub(/^[[:space:]]+/, "", ball)
+        sub(/[[:space:]]+$/, "", ball)
+        if (ball == agent || ball == "none") found = 1
+      }
       if ($0 ~ /^Ask: /) {
         ask = substr($0, 6)
         sub(/^[[:space:]]+/, "", ask)
@@ -100,21 +105,39 @@ stalled() {
     /^## (claude|cx|agy) → / {
       valid = ($2 == "claude" || $2 == "cx" || $2 == "agy") && $3 == "→"
       cur_sender = valid ? $2 : ""
+      in_kickoff = 0
+      is_close = 0
       # A longer title such as "kickoff — confirmed" keeps the current hold.
       if ($0 ~ /^## (claude|cx|agy) → [^ ]+: kickoff( — [^ ]+)?[[:space:]]*$/) {
         holder = ""
         passer = ""
+        in_kickoff = 1
+        has_owns = 0
+        owns = " "
+      } else if ($0 ~ /^## (claude|cx|agy) → [^ ]+: closed — confirmed( — [^ ]+)?[[:space:]]*$/) {
+        holder = ""
+        passer = ""
+        is_close = 1
       }
+    }
+    in_kickoff && /^Owns: (claude|cx|agy)([^[:alnum:]]|$)/ {
+      split(substr($0, 7), w, /[^[:alnum:]]/)
+      owns = owns w[1] " "
+      has_owns = 1
     }
     valid && /^Ball: / {
       next_holder = substr($0, 7)
+      sub(/^[[:space:]]+/, "", next_holder)
       sub(/[[:space:]]+$/, "", next_holder)
+      is_active_peer = (holder == "claude" || holder == "cx" || holder == "agy")
+      if (next_holder == "none" && !is_close && is_active_peer && cur_sender != holder && cur_sender != passer) next
       if (next_holder != holder) passer = cur_sender != next_holder ? cur_sender : ""
       holder = next_holder
     }
     END {
       is_peer = (holder == "claude" || holder == "cx" || holder == "agy") && holder != agent
-      exit (is_peer && (passer == "" || passer == agent)) ? 0 : 1
+      listed = !has_owns || index(owns, " " agent " ") > 0
+      exit (is_peer && listed && (passer == "" || passer == agent)) ? 0 : 1
     }
   ' "$file"
 }

@@ -108,6 +108,11 @@ baseline() {
   sleep 1
   printf '\n## cx → agy: handoff — 2026-01-01T00:20Z\n\nBall: agy\n' >> "$f"
   wake 'Ball: agy did not wake agy' agy
+  cursor=$(wc -l < "$f" | tr -d ' ')
+  start agy
+  sleep 1
+  printf '\n## cx → agy: trailing space — 2026-01-01T00:25Z\n\nAsk: none\nBall: agy \n' >> "$f"
+  wake 'trailing space on Ball: agy hid the entry wake' agy
   echo 'ok: Ball handoffs and closure wake once; irrelevant progress stays quiet; bad agent/file refused'
 }
 
@@ -304,6 +309,33 @@ stall_bystander() {
   wait "$pid" 2>/dev/null || true
   pid=
   echo 'ok: a bystander repeating the holder preserves the alarm for the passer'
+
+  # A bystander writing Ball: none on an ordinary entry keeps the active hold;
+  # closed — confirmed clears the hold whoever writes it.
+  stall_file '\n## claude → cx: kickoff — 2026-01-01T00:02Z\n\nOwns: claude — a\nOwns: cx — b\nOwns: agy — c\nBall: cx\n\n## agy → claude: kickoff — confirmed — 2026-01-01T00:05Z\n\nAsk: none\nBall: none\n'
+  start claude
+  wake 'a bystander Ball: none dropped the stall watch on the holder' claude "clodball: stall suspected for claude in $f (limit 25 minutes)"
+  stall_file '\n## claude → cx: kickoff — 2026-01-01T00:02Z\n\nOwns: claude — a\nOwns: cx — b\nOwns: agy — c\nBall: cx\n\n## agy → claude: closed — confirmed — 2026-01-01T00:05Z\n\nAsk: none\nBall: none\n'
+  start claude
+  quiet 'closed — confirmed written by a third agent'
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=
+  echo 'ok: bystander Ball: none preserves the hold; closed — confirmed clears it whoever writes'
+}
+
+stall_excluded() {
+  # An agent omitted from the current kickoff's Owns: lines gets no stall wake,
+  # even when the holder took its own ball (no passer).
+  stall_file '\n## claude → cx: kickoff — 2026-01-01T00:02Z\n\nOwns: claude — a\nOwns: cx — b\nBall: claude\n'
+  start agy
+  quiet 'excluded agent not listed in current kickoff Owns'
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=
+  start cx
+  wake 'listed peer did not receive no-passer stall wake' cx "clodball: stall suspected for cx in $f (limit 25 minutes)"
+  echo 'ok: an excluded agent receives no stall wake while listed peers still wake'
 }
 
 stall() {
@@ -447,6 +479,7 @@ stall() {
 case "${1:-all}" in
   stall-routing) stall_routing ;;
   stall-bystander) stall_bystander ;;
+  stall-excluded) stall_excluded ;;
   stall) stall ;;
   baseline) baseline ;;
   asks) asks ;;
@@ -457,7 +490,7 @@ case "${1:-all}" in
   output) output ;;
   wrapper) wrapper ;;
   all)
-    groups='baseline asks kickoff rearm headings defaults output wrapper stall stall-routing stall-bystander'
+    groups='baseline asks kickoff rearm headings defaults output wrapper stall stall-routing stall-bystander stall-excluded'
     children=
     for group in $groups; do
       sh "$here/$(basename "$0")" "$group" > "$tmp/$group.log" 2>&1 &

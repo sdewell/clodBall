@@ -21,8 +21,9 @@ still arrives through the user.
 ## Install
 
 The skill is the directory [skills/clodBall](skills/clodBall): a
-`SKILL.md`, the watcher at `scripts/clodball-watch`, and the Codex launcher
-at `scripts/clodball-codex`. Put that
+`SKILL.md`, two reference files under `references/`, the watcher at
+`scripts/clodball-watch`, and the Codex launcher at
+`scripts/clodball-codex`. Put that
 directory, or a symlink to it, where your agents discover skills:
 
 - Claude Code uses `~/.claude/skills/clodBall`.
@@ -134,7 +135,8 @@ The watcher also checks for silence. If the newest `Ball:` names a
 peer and the handoff file has not changed for more than 25 minutes,
 the watcher for the agent that passed that ball prints `clodball: stall suspected for <agent> in <path> (limit <N> minutes)`
 and exits. When the holder took the ball itself and has no passer, every
-other agent's watcher can wake. `CLODBALL_STALL_MINUTES` changes the limit.
+other agent's watcher can wake, except an agent that the kickoff's `Owns:`
+lines do not list. `CLODBALL_STALL_MINUTES` changes the limit.
 Set it on every arm and re-arm. The woken agent rechecks the condition and asks the peer
 for status in a `stall check` entry if the alarm is still current.
 A second unanswered check goes to `Ball: user`. This detects silence;
@@ -185,5 +187,10 @@ window while its previous monitor is still sleeping, then verifies re-arming.
 ## Where the rest lives
 
 The skill text, with the entry format, the kickoff, the check, and the
-close, is [skills/clodBall/SKILL.md](skills/clodBall/SKILL.md). It is
-the whole protocol; this README is only the install page.
+close, is [skills/clodBall/SKILL.md](skills/clodBall/SKILL.md). The
+Codex launcher procedure is
+[references/codex.md](skills/clodBall/references/codex.md), and stall
+wakes and recovery are
+[references/stall-and-recovery.md](skills/clodBall/references/stall-and-recovery.md).
+Those three files are the whole protocol; this README is only the
+install page.

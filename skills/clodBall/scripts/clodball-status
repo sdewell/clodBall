@@ -54,19 +54,19 @@ procs() {
     }'
 }
 
-# Lines of "sender recipient title ts ball target re owns", tab separated, one per entry.
+# Lines of "sender recipient title ts ball targets re owns", tab separated, one per entry.
 # The stamp is the text after the LAST " — " in the header. Ball and Ask follow
 # the watcher rule for who an entry is addressed to. owns lists the Owns: agents.
 entries_of() {
   awk '
-    function flush() { if (n) print sender "\t" recipient "\t" title "\t" ts "\t" ball "\t" target "\t" re "\t" owns }
+    function flush() { if (n) print sender "\t" recipient "\t" title "\t" ts "\t" ball "\t" targets "\t" re "\t" owns }
     function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
     # Only an agent header starts an entry; a "## Findings" body heading does not.
     /^## (claude|cx|agy) → / {
       flush(); n = 0
       if (($2 == "claude" || $2 == "cx" || $2 == "agy") && $3 == "→") {
         n = 1; sender = $2; recipient = $4; sub(/:$/, "", recipient)
-        ball = ""; target = ""; re = ""; owns = " "
+        ball = ""; targets = " "; re = ""; owns = " "
         h = $0; sub(/^## [^ ]+ → [^ ]+ /, "", h)
         sep = " — "; off = 0; pos = 0; rest = h
         while ((i = index(rest, sep)) > 0) { pos = off + i; off = pos; rest = substr(rest, i + 1) }
@@ -84,7 +84,7 @@ entries_of() {
       if (ask ~ /^claude[,:]/) t = "claude"
       if (ask ~ /^cx[,:]/) t = "cx"
       if (ask ~ /^agy[,:]/) t = "agy"
-      if (ask != "" && ask !~ /^none([^[:alnum:]]|$)/) target = t
+      if (ask != "" && ask !~ /^none([^[:alnum:]]|$)/ && t != "" && !index(targets, " " t " ")) targets = targets t " "
     }
     END { flush() }
   ' "$handoff"
@@ -212,14 +212,24 @@ printf '%s\n' "$entries" | awk -F'\t' '
     for (i = 1; i <= n; i++) if (ti[i] == "kickoff") k = i
     print "Kickoff: " (k ? ts[k] : "none")
     count = 0
-    for (i = (k ? k : 1); i <= n; i++) {
+    start = k ? k : 1
+    for (i = start; i <= n; i++) {
       for (a = 1; a <= 3; a++) {
         who = agents[a]
         # Every Owns: agent but the writer owes the kickoff a confirmation.
         owes = (i == k && index(ow[i], " " who " "))
-        if (s[i] == who || (ball[i] != who && tg[i] != who && !owes)) continue
+        if (s[i] == who || (ball[i] != who && !index(tg[i], " " who " ") && !owes)) continue
         cited = "no"; later = "no"
-        for (j = i + 1; j <= n; j++) if (s[j] == who) { later = "yes"; if (ts[i] != "" && re[j] == ts[i]) cited = "yes" }
+        for (j = i + 1; j <= n; j++) {
+          if (s[j] != who) continue
+          later = "yes"
+          if (ts[i] != "" && re[j] == ts[i]) {
+            matches = 0
+            for (m = start; m < j; m++) if (s[m] != who && ts[m] == ts[i]) matches++
+            if (matches == 1) cited = "yes"
+            else if (cited == "no") cited = "ambiguous"
+          }
+        }
         print "Request for " who ": " ts[i] " " ti[i] " — cited in " who "\047s Re: " cited "; later " who " entry: " later
         count++
       }

@@ -286,6 +286,34 @@ kickoff_owners() {
   echo 'ok: each Owns: agent other than the writer is listed as owing the kickoff a confirmation'
 }
 
+multi_ask() {
+  fixture multi-ask
+  {
+    printf '## claude → cx: kickoff — 2026-03-01T09:00:00Z\n\nOwns: claude — a\nOwns: cx — b\nOwns: agy — c\nAsk: Cx, start\nBall: claude\n\n'
+    printf '## claude → cx: dual ask — 2026-03-01T09:05:00Z\n\nAsk: Cx, review A\nAsk: Agy, review B\nBall: claude\n'
+  } >> "$handoff"
+  run_status "$handoff"
+  has 'Request for cx: 2026-03-01T09:05:00Z dual ask — cited in cx'"'"'s Re: no; later cx entry: no'
+  has 'Request for agy: 2026-03-01T09:05:00Z dual ask — cited in agy'"'"'s Re: no; later agy entry: no'
+  echo 'ok: multiple Ask targets in one entry are all listed'
+}
+
+same_stamp() {
+  fixture same-stamp
+  {
+    printf '## claude → cx: kickoff — 2026-03-01T09:00:00Z\n\nOwns: claude — a\nOwns: cx — b\nOwns: agy — c\nAsk: Cx, start\nBall: claude\n\n'
+    printf '## claude → cx: first — 2026-03-01T09:10:00Z\n\nBall: cx\n\n'
+    printf '## agy → cx: second — 2026-03-01T09:10:00Z\n\nBall: cx\n\n'
+    printf '## cx → claude: reply — 2026-03-01T09:11:00Z\n\nAsk: none\nBall: claude\nRe: 2026-03-01T09:10:00Z\n'
+  } >> "$handoff"
+  run_status "$handoff"
+  has 'Request for cx: 2026-03-01T09:10:00Z first — cited in cx'"'"'s Re: ambiguous; later cx entry: yes'
+  has 'Request for cx: 2026-03-01T09:10:00Z second — cited in cx'"'"'s Re: ambiguous; later cx entry: yes'
+  lacks '2026-03-01T09:10:00Z first — cited in cx'"'"'s Re: yes'
+  lacks '2026-03-01T09:10:00Z second — cited in cx'"'"'s Re: yes'
+  echo 'ok: same-stamp Re matches are reported as ambiguous'
+}
+
 read_only() {
   fixture read-only
   printf 'queued\n' > "$state_dir/phase.txt"
@@ -329,8 +357,10 @@ case "${1:-all}" in
   skill-installs) skill_installs ;;
   requests) requests ;;
   kickoff-owners) kickoff_owners ;;
+  multi-ask) multi_ask ;;
+  same-stamp) same_stamp ;;
   read-only) read_only ;;
   bad-args) bad_args ;;
-  all) live; duplicate; stale; live_launcher; ps_failed; queued; uncertain; acknowledgements; missing_evidence; skill_installs; requests; kickoff_owners; read_only; bad_args ;;
+  all) live; duplicate; stale; live_launcher; ps_failed; queued; uncertain; acknowledgements; missing_evidence; skill_installs; requests; kickoff_owners; multi_ask; same_stamp; read_only; bad_args ;;
   *) fail "unknown test: $1" ;;
 esac
