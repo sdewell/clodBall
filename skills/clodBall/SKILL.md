@@ -82,8 +82,8 @@ Re: <timestamp of the entry this answers>
 
 - `<to>` is exactly one agent. To ask a second agent in the same entry, add
   an `Ask:` line that starts with its name: `Ask: Agy, <request>`.
-- `Ball:` names who responds next to that entry. It is not a lock:
-  independent work continues.
+- `Ball:` names who responds next (not a lock; independent work continues).
+  A reply that sets the user or a third peer adds an `Ask:` to the requester.
 - Use `Re:` only when replying, with the stamp of the entry you handled. Read
   your own stamp from the clock in the same turn as the append:
   `date -u +%Y-%m-%dT%H:%M:%SZ`. Never use a remembered time.

@@ -8,8 +8,11 @@ The watcher prints the new-entry line for a peer entry after your cursor
 that has `Ball:` naming you, `Ball: none`, an `Ask:` addressed to you, or
 the title `kickoff`. The header's recipient addresses an Ask, unless the
 Ask starts with `Claude,`, `Cx,`, or `Agy,`. `Ask: none`, with or without
-a note after it, and your own entries do not wake it. A new entry takes
-priority over a stall.
+a note after it, and your own entries do not wake it. `Ball:` naming the
+user or another agent does not wake you by itself. So a reply that sets
+`Ball: user`, or passes the ball to a third agent, includes an `Ask:`
+addressed to the requester; an Ask addressed to someone else leaves the
+requester asleep. A new entry takes priority over a stall.
 
 A protocol test (one exchange, one quiet check, one stop) ends with every
 watcher stopped.
