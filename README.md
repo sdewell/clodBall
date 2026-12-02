@@ -2,9 +2,9 @@
 
 > **Purpose:** what clodBall is, how to install it, and how to use it. **Use:** read first; update when the install or the invocation changes.
 
-![clodBall: Claude and Codex handoff](assets/clodball-lockup-2.png)
+![clodBall: Claude, Codex, and Antigravity handoff](assets/clodball-lockup-3.png)
 
-![Parallel or staged workflows: Claude and Codex build a sign-up feature on two lanes, passing the ball for reviews, a prerequisite, and the final check](assets/parallel-or-staged-workflows.png)
+![Parallel or staged workflows: Claude, Codex, and Antigravity build a sign-up feature on three lanes, passing the ball for the kickoff, a prerequisite, reviews, and the final check](assets/parallel-or-staged-workflows.png)
 
 clodBall is a handoff routine for coding agents—Claude Code, Codex, and
 Antigravity (agy)—working one project together. Part of the motivation is
