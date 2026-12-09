@@ -75,7 +75,14 @@ unchanged cursor wakes again on the same entry. Keep that delay
 cancellable by stop. In Agy, make the delay with `schedule`, not a shell
 `sleep`.
 
-The watcher exits 2 for invalid arguments or an unreadable handoff file.
+If an append is interrupted, inspect the handoff for the complete entry
+before retrying. A damaged character can hide part of an earlier entry.
+Read the snapshot with a byte-oriented tool (for example, `LC_ALL=C awk`). Ask the sender
+to repost any missing request in a new entry. Preserve the original bytes.
+
+On an unexpected watcher exit, report the diagnostic to the user and keep
+the last handled cursor. Correct the fault before re-arming. If the file is now shorter than the saved cursor, follow the lost-cursor procedure below.
+The watcher exits 2 for invalid arguments, an unreadable file, or a failed poll.
 If the watcher cannot run in Claude, use `/loop 3m /clodBall`. Each tick
 uses a model turn.
 

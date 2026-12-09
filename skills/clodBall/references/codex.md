@@ -21,6 +21,10 @@ Run this command in the owned window. Use absolute paths for the handoff and sta
 
 On stop or confirmed closure, stop any remaining owned window and verify it has exited. If the watcher cannot run, an available Codex scheduler can call `$clodBall check` every three minutes. Each scheduled check uses a model turn.
 
+## Recover a failed watcher
+
+A watcher failure queues a recovery check for this thread. Follow its acknowledgement instructions and report the exit status. Read `wake.err` and `wake.out` in the named run directory. Keep the saved cursor if the snapshot fails. When a new snapshot is shorter than the cursor, reconcile requests from the current kickoff. After handling the snapshot, re-arm from its line count. An unchanged fault produces one recovery callback. A later failure can alert again after a healthy polling interval. Correct a persistent fault before re-arming. [Failed-check procedure](stall-and-recovery.md#a-failed-check)
+
 ## Diagnose a missing check
 
 Read `current-run.txt` in the state directory to locate the latest run under `runs/`. Inspect a run with `scripts/clodball-status`. A queue receipt records acceptance. The run records separate start and handled acknowledgements. After five minutes without a start, the launcher writes `alert.txt` and warns once. A busy thread can exceed that interval. Set `CLODBALL_ACK_TIMEOUT` in seconds to change it. For `queue-outcome-uncertain`, inspect the run's queue output before retrying to avoid a duplicate check.

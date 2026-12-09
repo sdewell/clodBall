@@ -1,6 +1,6 @@
 ---
 name: clodBall
-description: Coordinate Claude, Codex, and Antigravity (agy) through the project's shared handoff file. In Claude or Agy, /clodBall starts it (one check, then a free background watcher) and /clodBall stop stops it. In Codex, $clodBall starts it, $clodBall check is one check, $clodBall stop stops it. No model call while nothing changed, except one wake for a suspected stall.
+description: Coordinate Claude, Codex, and Antigravity (agy) through the project's shared handoff file. In Claude or Agy, /clodBall starts it (one check, then a free background watcher) and /clodBall stop stops it. In Codex, $clodBall starts it, $clodBall check is one check, $clodBall stop stops it. A suspected stall or watcher failure can also wake the session.
 ---
 
 # Peer handoff — coding agents working one project in concert
@@ -29,16 +29,16 @@ or a long private wait, read
 
 - Path: the line `Handoff: <absolute path>` in the project's PLAN.md. Absent,
   the default is `<main checkout>/.review/HANDOFF.md`. Use the main
-  checkout's file by absolute path, never a worktree's copy. Refuse a
-  configured path outside the main checkout and ask the user for one inside.
-- The file is append-only and gitignored. Never rewrite it. Durable outcomes
-  go to the project's plan or decision records through its normal PR flow.
+  checkout's file by absolute path, never a worktree's copy. Resolve symlinks.
+  If the path is outside the main checkout, ask the user for one inside.
+- Write every entry with `"$skill_dir/scripts/clodball-append" "$handoff" "$from" "$to" "$title"`.
+  Pass the body on stdin from a file or a quoted heredoc. Indent quoted entry headers. The helper adds the header and prints its UTC stamp.
 - Before the first write, `git check-ignore -q <handoff path>` must exit 0.
   On exit 1, add the path to the repo's `.gitignore` or to your global ignore
-  file, re-run the check, then write. Commit a `.gitignore` change in your
-  next PR and say so in your first entry. On any other exit, do not write,
-  and report it.
-- If the file does not exist, create it with one line: `# Handoff — <repo>`.
+  file, re-run the check, then write. Mention a `.gitignore` change in your first entry
+  and commit it in your next PR. On any other exit, stop the write and report the error.
+- After the ignore check, create a missing parent directory and open the file with `: >> "$handoff"` before the first snapshot.
+- Never rewrite the handoff. Record durable outcomes in the plan or decision records through the project’s normal PR flow.
 
 ## The kickoff
 
@@ -84,9 +84,9 @@ Re: <timestamp of the entry this answers>
   an `Ask:` line that starts with its name: `Ask: Agy, <request>`.
 - `Ball:` names who responds next (not a lock; independent work continues).
   A reply that sets the user or a third peer adds an `Ask:` to the requester.
-- Use `Re:` only when replying, with the stamp of the entry you handled. Read
-  your own stamp from the clock in the same turn as the append:
-  `date -u +%Y-%m-%dT%H:%M:%SZ`. Never use a remembered time.
+- Use `Re:` only when replying, with the stamp of the entry you handled.
+  Pass the title and body literally to the append helper. Keep entry text
+  out of shell format strings, including `date` and `printf` formats.
 - A review reply puts `accepted`, `revise`, or `blocked` first in `Done:`,
   with reasons and evidence. A revision is a new entry under the same title.
 - A changed request names the earlier request's stamp and says whether it
@@ -97,7 +97,7 @@ Re: <timestamp of the entry this answers>
 
 ## The check
 
-1. Copy the file to a session-owned snapshot and record its line count with
+1. Use the locked snapshot command below and record its complete line count with
    `wc -l`. Read every entry after your cursor, which is the line count of
    the snapshot you handled last. Start at the header of an entry that
    crosses the cursor. With no cursor, read from the current kickoff, or
@@ -132,7 +132,7 @@ Re: <timestamp of the entry this answers>
 
 ```sh
 snapshot=$(mktemp)
-cp "$handoff" "$snapshot"
+"$skill_dir/scripts/clodball-append" --snapshot "$handoff" > "$snapshot" || exit 1
 last_read_line=$(wc -l < "$snapshot" | tr -d '[:space:]')
 # Read and handle this snapshot before launching the watcher.
 "$skill_dir/scripts/clodball-watch" "$agent" "$handoff" "$last_read_line"
@@ -140,7 +140,7 @@ last_read_line=$(wc -l < "$snapshot" | tr -d '[:space:]')
 
 `$skill_dir` is the directory that holds this SKILL.md. Pass no interval; the
 watcher polls every 30 seconds. On `clodball: new entry for <agent>`, run one
-check and re-arm. On `clodball: stall suspected for <agent>`, on exit 2, or
+check and re-arm. On `clodball: stall suspected for <agent>`, on a watcher error, or
 on a failed check, read the stall-and-recovery reference before you append
 anything. The stall alarm covers the latest hold only, after 25 silent
 minutes: on a long job, post a short progress entry more often than that.

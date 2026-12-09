@@ -17,7 +17,9 @@ jobs:
       - name: Install tmux for launcher integration
         run: sudo apt-get update && sudo apt-get install --yes tmux
       - name: shellcheck
-        run: shellcheck -s sh skills/clodBall/scripts/clodball-watch skills/clodBall/scripts/clodball-codex skills/clodBall/scripts/clodball-status bin/clodball-watch tests/test-watch.sh tests/test-codex.sh tests/test-status.sh
+        run: shellcheck -s sh skills/clodBall/scripts/clodball-watch skills/clodBall/scripts/clodball-codex skills/clodBall/scripts/clodball-status bin/clodball-watch tests/test-watch.sh tests/test-codex.sh tests/test-status.sh tests/test-append.sh
+      - name: Concurrent handoff writes
+        run: sh tests/test-append.sh
       - name: test
         run: sh tests/test-watch.sh
       - name: Codex launcher

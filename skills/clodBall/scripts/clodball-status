@@ -9,6 +9,9 @@
 # not independent proof an entry was read, delivered, answered, or resolved.
 # Exit 2 means invalid arguments; anything else exits 0.
 set -u
+# Scan damaged handoff bytes without locale conversion failures.
+LC_ALL=C
+export LC_ALL
 
 die() {
   echo "clodball-status: $*" >&2
@@ -113,7 +116,7 @@ for skill_path in \
   echo "Skill file ~/$skill_path: $(found "$HOME/$skill_path")"
 done
 tools=
-for tool in git awk tmux codex; do
+for tool in git awk perl tmux codex; do
   if command -v "$tool" > /dev/null 2>&1; then tools="$tools $tool ok,"; else tools="$tools $tool missing,"; fi
 done
 echo "Tools:${tools%,}"
@@ -154,17 +157,22 @@ entries=
     echo "Launcher state $dir:"
     if [ -r "$run/run-path.txt" ]; then
       echo "  run: $run"
-      for field in queued-at started-at handled-at alert; do
+      for field in queued-at started-at handled-at watcher-status; do
         value=
         [ -r "$run/$field.txt" ] && { IFS= read -r value < "$run/$field.txt" || :; }
         case "$field" in
           queued-at) label='queued at' ;;
           started-at) label='started acknowledgement' ;;
           handled-at) label='handled acknowledgement' ;;
-          alert) label=alert ;;
+          watcher-status) label='watcher exit' ;;
         esac
         echo "  $label: ${value:-not recorded}"
       done
+      if [ -r "$run/alert.txt" ] && [ -s "$run/alert.txt" ]; then
+        awk '{ print "  alert: " $0 }' "$run/alert.txt"
+      else
+        echo '  alert: not recorded'
+      fi
     fi
     mtime=unknown
     if [ -n "$phase" ]; then
@@ -187,6 +195,7 @@ entries=
           echo '  note: queued and launcher exited (normal); queued is not read'
         fi ;;
       queue-outcome-uncertain:*) echo '  note: queue outcome uncertain; inspect queue.out before retrying' ;;
+      queue-failed:*) echo '  note: queue failed; inspect queue.err before retrying' ;;
     esac
     if [ "$phase" = queued ]; then
       after=$(printf '%s\n' "$entries" | awk -F'\t' -v m="$mtime" '$1 == "cx" && $4 >= m { print $4; exit }')

@@ -476,7 +476,38 @@ stall() {
   echo 'ok: a stall limit that is not a positive integer is refused with exit 2'
 }
 
+malformed_bytes() {
+  fixture
+  printf '\n## cx → claude: damaged progress — 2026-01-01T00:05Z\n\nDone: truncated character \377\nAsk: none\nBall: cx\n' >> "$f"
+  cursor=$(wc -l < "$f" | tr -d ' ')
+  cp "$f" "$tmp/before"
+  locale -a > "$tmp/locales"
+  utf8_locale=
+  while IFS= read -r candidate; do
+    charmap=$(LC_ALL="$candidate" locale charmap 2>/dev/null) || continue
+    case "$charmap" in UTF-8|UTF8) utf8_locale=$candidate; break ;; esac
+  done < "$tmp/locales"
+  [ -n "$utf8_locale" ] || { echo 'FAIL: no installed UTF-8 locale is available'; exit 1; }
+  LC_ALL=$utf8_locale
+  export LC_ALL
+  start claude
+  quiet 'malformed bytes in an already handled entry'
+  printf '\n## cx → claude: review — 2026-01-01T00:10Z\n\nAsk: Claude, inspect the result\nBall: cx\n' >> "$f"
+  cp "$f" "$tmp/expected"
+  wake 'malformed body bytes hid the next peer request' claude
+  cmp -s "$f" "$tmp/expected" || { echo 'FAIL: watcher changed malformed handoff bytes'; exit 1; }
+
+  # The stall scan reads the same damaged history after the pending scan.
+  cp "$tmp/before" "$f"
+  touch -t 202001010000 "$f"
+  start claude
+  wake 'malformed body bytes hid the stall alarm' claude "clodball: stall suspected for claude in $f (limit 25 minutes)"
+  cmp -s "$f" "$tmp/before" || { echo 'FAIL: stall scan changed malformed handoff bytes'; exit 1; }
+  echo 'ok: malformed body bytes preserve quiet polling, new-entry wakes, stall wakes, and exact file contents'
+}
+
 case "${1:-all}" in
+  malformed-bytes) malformed_bytes ;;
   stall-routing) stall_routing ;;
   stall-bystander) stall_bystander ;;
   stall-excluded) stall_excluded ;;
@@ -490,7 +521,7 @@ case "${1:-all}" in
   output) output ;;
   wrapper) wrapper ;;
   all)
-    groups='baseline asks kickoff rearm headings defaults output wrapper stall stall-routing stall-bystander stall-excluded'
+    groups='baseline asks kickoff rearm headings defaults output wrapper stall stall-routing stall-bystander stall-excluded malformed-bytes'
     children=
     for group in $groups; do
       sh "$here/$(basename "$0")" "$group" > "$tmp/$group.log" 2>&1 &

@@ -14,6 +14,27 @@
 # changed for CLODBALL_STALL_MINUTES (default 25, a positive integer).
 # Exit 2 means invalid arguments, a missing file, or a failed poll.
 set -u
+# Entries can contain a truncated UTF-8 character from an older writer.
+# Scan bytes so one damaged body line cannot stop every subsequent poll.
+LC_ALL=C
+export LC_ALL
+sleep_pid=
+cancel_watch() {
+  trap '' HUP INT TERM
+  if [ -n "$sleep_pid" ]; then
+    kill "$sleep_pid" 2>/dev/null || :
+    wait "$sleep_pid" 2>/dev/null || :
+  fi
+  exit "$1"
+}
+trap 'cancel_watch 129' HUP
+trap 'cancel_watch 130' INT
+trap 'cancel_watch 143' TERM
+ready_file=${CLODBALL_READY_FILE:-}
+case "$ready_file" in
+  ''|/*) ;;
+  *) echo 'clodball-watch: readiness file must be absolute' >&2; exit 2 ;;
+esac
 
 default_interval=30
 stall_minutes=${CLODBALL_STALL_MINUTES:-25}
@@ -166,6 +187,22 @@ while :; do
     echo "clodball-watch: cannot poll $file for a stall" >&2
     exit 2
   fi
-  sleep "$interval" || exit 2
+  sleep "$interval" &
+  sleep_pid=$!
+  if wait "$sleep_pid"; then
+    :
+  else
+    status=$?
+    echo "clodball-watch: sleep failed with exit $status at interval $interval seconds; stopping watcher for $file" >&2
+    exit 2
+  fi
+  sleep_pid=
+  if [ -n "$ready_file" ]; then
+    if ! printf '%s\n' "$$" > "$ready_file"; then
+      echo "clodball-watch: cannot record completed polling interval in $ready_file; stopping watcher" >&2
+      exit 2
+    fi
+    ready_file=
+  fi
 done
 printf 'clodball: %s for %s in %s%s\n' "$kind" "$agent" "$file" "$suffix"

@@ -13,18 +13,16 @@ so it can use the strengths of each model and its harness. It is one
 append-only file per project, one skill the agents read, and one small
 watcher script that wakes an agent when a peer hands it the ball,
 or when a peer has held the ball in silence for more than 25 minutes.
-The ball is the `Ball:` line every entry carries. Nothing here is a
-lock, a queue, or an
-authority: a peer's entry is a peer's judgment, and the user's word
-still arrives through the user.
+The `Ball:` line names who acts next. The append helper holds a lock
+while it publishes each entry. A peer's entry carries that peer's judgment.
+The user's word still arrives through the user.
 
 ## Install
 
-The skill is the directory [skills/clodBall](skills/clodBall): a
-`SKILL.md`, two reference files under `references/`, the watcher at
-`scripts/clodball-watch`, and the Codex launcher at
-`scripts/clodball-codex`. Put that
-directory, or a symlink to it, where your agents discover skills:
+The [skill directory](skills/clodBall) contains the shared instructions,
+recovery references, and scripts for appending entries, watching the handoff,
+and reporting status. Put that directory, or a symlink to it, where your
+agents discover skills:
 
 - Claude Code uses `~/.claude/skills/clodBall`.
 - Codex uses `~/.agents/skills/clodBall`.
@@ -41,7 +39,9 @@ in this repo forwards to the same script for callers that use that path.
 The handoff file is never committed. Add `.review/HANDOFF.md` to the
 repo's `.gitignore`, or `**/.review/HANDOFF.md` to your global git
 ignore file. The skill proves the ignore with `git check-ignore` before
-it writes.
+it writes. All participating agents must use the packaged append helper for
+every entry. When upgrading a running session, reload the skill instructions
+and re-arm its watcher from the last handled cursor.
 
 `VERSION` holds the release version; each release is also a tag `v<VERSION>`.
 
@@ -85,7 +85,8 @@ work lands; a goal change is a new kickoff entry.
 
 ## Requirements
 
-- macOS or Linux. The watcher and its tests use POSIX `sh`, `awk`,
+- macOS or Linux with Perl 5 and its core modules for the append helper.
+  The watcher and its tests use POSIX `sh`, `awk`,
   `sleep`, and `find` with `-H` and `-mmin`. The repo's workflow runs them
   on Ubuntu, and the skill is developed and used on macOS.
   Windows is untested: the watcher needs a
@@ -112,7 +113,8 @@ work lands; a goal change is a new kickoff entry.
 skills/clodBall/scripts/clodball-watch claude /path/to/repo/.review/HANDOFF.md "$last_read_line"
 ```
 
-First read a scratch snapshot of the handoff file. Set `last_read_line`
+Use `scripts/clodball-append --snapshot "$handoff" > "$snapshot"` to take
+a snapshot while writers wait. After a successful copy, set `last_read_line`
 to that snapshot's complete line count, then pass it to the watcher after
 handling the snapshot. Do not count the live file when re-arming: an entry
 may have arrived since the read. The poll interval defaults to 30 seconds
@@ -145,7 +147,8 @@ the revalidation and ending rules. Exit 2 means invalid arguments,
 an unreadable file, or a failed poll.
 
 Codex uses the packaged `scripts/clodball-codex` launcher in its owned
-tmux window. It waits for one wake, queues one check, and monitors for a
+tmux window. A failed watcher queues a recovery check with the exit status
+and diagnostic path. A normal wake queues one check. The launcher monitors for a
 start acknowledgement for up to five minutes. A missing acknowledgement
 leaves a warning; it never resends. Each launch preserves its receipts,
 including separate `started` and `handled` acknowledgements from the check.
@@ -156,14 +159,14 @@ watch-and-queue script.
 `scripts/clodball-status <absolute handoff path> [<absolute state dir> ...]`
 prints what the files and processes show about a handoff, its watchers,
 and any launcher state directory, including recorded acknowledgements and
-warnings. Skill files are listed by global path, and discovery by a host
-remains unknown. It changes nothing. A warning identifies a missing acknowledgement,
-not the cause; the Codex thread may still be busy.
+warnings. An alert can report a watcher failure or a missing start
+acknowledgement. A busy thread can delay an acknowledgement.
 
 ## Check
 
 ```sh
-shellcheck -s sh skills/clodBall/scripts/clodball-watch skills/clodBall/scripts/clodball-codex skills/clodBall/scripts/clodball-status bin/clodball-watch tests/test-watch.sh tests/test-codex.sh tests/test-status.sh
+shellcheck -s sh skills/clodBall/scripts/clodball-watch skills/clodBall/scripts/clodball-codex skills/clodBall/scripts/clodball-status bin/clodball-watch tests/test-watch.sh tests/test-codex.sh tests/test-status.sh tests/test-append.sh
+sh tests/test-append.sh
 sh tests/test-watch.sh
 sh tests/test-codex.sh
 sh tests/test-status.sh

@@ -6,7 +6,14 @@ scripts="$here/../skills/clodBall/scripts"
 launcher_source=${CLODBALL_CODEX:-"$scripts/clodball-codex"}
 tmp=$(mktemp -d)
 socket_dir=
+background_pids=
 cleanup() {
+  for owned_pid in $background_pids; do
+    kill "$owned_pid" 2>/dev/null || :
+  done
+  for owned_pid in $background_pids; do
+    wait "$owned_pid" 2>/dev/null || :
+  done
   if [ -n "$socket_dir" ]; then
     tmux -S "$socket_dir/s" kill-server 2>/dev/null || :
     rm -rf "$socket_dir"
@@ -123,10 +130,21 @@ watcher_failure() {
   rm "$handoff"
   run_launcher
   [ "$launch_status" -eq 2 ] || fail "failed watcher exited $launch_status instead of 2"
-  [ "$(cat "$state_dir/phase.txt")" = watcher-failed ] || fail 'watcher failure did not update its phase'
+  run_dir=$(cat "$state_dir/current-run.txt")
+  [ "$(cat "$state_dir/phase.txt")" = queued ] || fail 'watcher failure notification was not queued'
+  [ "$(cat "$run_dir/watcher-status.txt")" = 2 ] || fail 'watcher failure lost its exit status'
   [ -s "$state_dir/wake.err" ] || fail 'watcher diagnostic was lost'
-  [ ! -e "$case_dir/calls" ] || fail 'failed watcher still queued a check'
-  echo 'ok: watcher failure keeps its diagnostic and exit status, reports failure, and queues nothing'
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'watcher failure did not queue exactly one notification'
+  grep -Fq "\$clodBall check: watcher failed (exit 2)" "$case_dir/args" || fail 'notification does not name the failed watcher'
+  grep -Fq "$run_dir/wake.err" "$case_dir/args" || fail 'notification does not point to the diagnostic'
+  grep -Fq 'If reading or handling the snapshot fails, retain the saved cursor' "$case_dir/args" || fail 'notification does not retain the cursor on failed handling'
+  grep -Fq 'If the snapshot is shorter than the saved cursor, reconcile requests from the current kickoff' "$case_dir/args" || fail 'notification does not reconcile a shorter snapshot'
+  grep -Fq 'save its complete line count as the cursor' "$case_dir/args" || fail 'notification does not save the successfully handled snapshot cursor'
+  grep -Fq 'Re-arm only after the fault is resolved' "$case_dir/args" || fail 'notification permits re-arming a persistent fault'
+  grep -Fq 'watcher failed with exit 2' "$run_dir/alert.txt" || fail 'watcher failure alert was lost'
+  grep -Fq 'no started acknowledgement' "$run_dir/alert.txt" || fail 'watcher notification lost its acknowledgement watchdog'
+  [ "$(cat "$state_dir/cursor.txt")" = "$cursor" ] || fail 'failed watcher advanced the saved cursor'
+  echo 'ok: watcher failure queues one recovery notification, preserves diagnostics and exit status, and retains the saved cursor'
 }
 
 watcher_receipt() {
@@ -137,10 +155,227 @@ printf 'clodball: new entry for cx in %s\nextra output\n' "$2"
 SH
   run_launcher
   [ "$launch_status" -eq 2 ] || fail "malformed watcher receipt exited $launch_status instead of 2"
-  [ "$(cat "$state_dir/phase.txt")" = invalid-wake-output ] || fail 'malformed watcher receipt is not reported'
+  run_dir=$(cat "$state_dir/current-run.txt")
+  [ "$(cat "$state_dir/phase.txt")" = queued ] || fail 'malformed watcher receipt did not queue a recovery notification'
   [ -s "$state_dir/wake.out" ] || fail 'malformed watcher receipt was lost'
-  [ ! -e "$case_dir/calls" ] || fail 'malformed watcher receipt still queued a check'
-  echo 'ok: extra watcher output is retained and refused before queuing'
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'malformed watcher receipt did not queue exactly one notification'
+  [ "$(cat "$run_dir/watcher-status.txt")" = 0 ] || fail 'malformed watcher receipt lost the real child exit status'
+  grep -Fq "\$clodBall check: watcher failed (invalid wake output)" "$case_dir/args" || fail 'malformed receipt queued a normal check'
+  grep -Fq "$run_dir/wake.out" "$case_dir/args" || fail 'malformed receipt notification does not point to the evidence'
+  grep -Fq 'invalid wake output' "$run_dir/alert.txt" || fail 'malformed receipt produced no retained alert'
+  echo 'ok: extra watcher output is retained and queues one diagnostic recovery callback while refusing a normal check'
+}
+
+recovery_dedup() {
+  fixture recovery-dedup
+  rm "$handoff"
+  run_launcher
+  [ "$launch_status" -eq 2 ] || fail 'initial watcher failure was not reported'
+  first_run=$(cat "$state_dir/current-run.txt")
+  run_launcher
+  [ "$launch_status" -eq 2 ] || fail 'repeated watcher failure lost its status'
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'identical unresolved watcher failure queued a duplicate notification'
+  [ "$(cat "$state_dir/phase.txt")" = recovery-already-queued ] || fail 'suppressed failure lost its recorded phase'
+  [ "$(cat "$state_dir/recovery-run.txt")" = "$first_run" ] || fail 'suppressed failure replaced the accepted recovery identity'
+  "$launcher" ack started "$first_run"
+  "$launcher" ack handled "$first_run"
+  run_launcher
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'handling a snapshot permitted repeated alerts for a persistent fault'
+  cat > "$case_dir/skill/scripts/clodball-watch" <<'SH'
+#!/bin/sh
+echo 'a different polling failure' >&2
+exit 2
+SH
+  run_launcher
+  [ "$launch_status" -eq 2 ] || fail 'different watcher failure lost its status'
+  [ "$(wc -l < "$case_dir/calls" | tr -d '[:space:]')" -eq 2 ] || fail 'a genuinely different failure was suppressed'
+  echo 'ok: identical unresolved watcher failures retain one recovery callback while a different failure can notify'
+}
+
+recovery_queue() {
+  fixture recovery-queue-failed
+  rm "$handoff"
+  cp "$case_dir/bin/codex" "$case_dir/working-codex"
+  cat > "$case_dir/bin/codex" <<'SH'
+#!/bin/sh
+printf 'call\n' >> "$CODEX_TEST_CASE/calls"
+echo 'transport failed before accepting recovery' >&2
+exit 7
+SH
+  run_launcher
+  [ "$launch_status" -eq 7 ] || fail 'failed recovery queue lost its status'
+  [ "$(cat "$state_dir/phase.txt")" = queue-failed ] || fail 'failed recovery queue lost its phase'
+  grep -Fq 'recovery notification queue failed' "$case_dir/stderr" || fail 'failed recovery queue was reported as an ordinary check'
+  [ ! -e "$state_dir/recovery-run.txt" ] || fail 'failed queue prevented a recovery retry'
+  cp "$case_dir/working-codex" "$case_dir/bin/codex"
+  run_launcher
+  [ "$launch_status" -eq 2 ] || fail 'retried watcher recovery lost its underlying status'
+  [ "$(wc -l < "$case_dir/calls" | tr -d '[:space:]')" -eq 2 ] || fail 'failed recovery queue was not retried once'
+  run_launcher
+  [ "$(wc -l < "$case_dir/calls" | tr -d '[:space:]')" -eq 2 ] || fail 'accepted retry was queued repeatedly'
+
+  fixture recovery-queue-uncertain
+  rm "$handoff"
+  cat > "$case_dir/bin/codex" <<'SH'
+#!/bin/sh
+printf 'call\n' >> "$CODEX_TEST_CASE/calls"
+echo 'unrecognized queue confirmation'
+SH
+  run_launcher
+  uncertain_run=$(cat "$state_dir/current-run.txt")
+  [ "$(cat "$uncertain_run/phase.txt")" = queue-outcome-uncertain ] || fail 'uncertain recovery receipt was not retained'
+  run_launcher
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'uncertain recovery queue was retried automatically'
+  [ "$(cat "$state_dir/recovery-run.txt")" = "$uncertain_run" ] || fail 'uncertain recovery lost its evidence pointer'
+  echo 'ok: failed recovery queues permit retry while accepted or uncertain queues bound identical notifications'
+}
+
+unexpected_kill() {
+  fixture unexpected-kill
+  cat > "$case_dir/skill/scripts/clodball-watch" <<'SH'
+#!/bin/sh
+printf '%s\n' "$$" > "$CODEX_TEST_CASE/watcher-pid"
+exec /bin/sleep 30
+SH
+  PATH="$case_dir/bin:$PATH" "$launcher" "$thread" "$handoff" "$cursor" "$state_dir" \
+    > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  launcher_pid=$!
+  background_pids="$launcher_pid"
+  attempt=0
+  while [ ! -s "$case_dir/watcher-pid" ] && [ "$attempt" -lt 30 ]; do
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+  [ -s "$case_dir/watcher-pid" ] || fail 'watcher did not start before unexpected kill'
+  killed_pid=$(cat "$case_dir/watcher-pid")
+  background_pids="$background_pids $killed_pid"
+  kill -KILL "$killed_pid"
+  if wait "$launcher_pid"; then fail 'unexpectedly killed watcher exited successfully'; else
+    [ "$?" -eq 137 ] || fail 'unexpected watcher kill lost its signal exit status'
+  fi
+  background_pids=
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'unexpected kill was suppressed as an explicit stop'
+  grep -Fq 'watcher failed (exit 137)' "$case_dir/args" || fail 'unexpected kill notification lost its signal status'
+  echo 'ok: an unexpected watcher kill queues recovery with its signal exit status'
+}
+
+cancellation() {
+  for signal in HUP INT TERM; do
+    fixture "cancellation-$signal"
+    cat > "$case_dir/bin/sleep" <<'SH'
+#!/bin/sh
+printf '%s\n' "$$" > "$CODEX_TEST_CASE/poll-sleep-pid"
+exec /bin/sleep 30
+SH
+    # Reset the signal disposition before exec, including INT for a shell background job.
+    PATH="$case_dir/bin:$PATH" ruby -e 'Signal.trap("INT", "DEFAULT"); exec(*ARGV)' \
+      "$launcher" "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" &
+    launcher_pid=$!
+    background_pids="$background_pids $launcher_pid"
+    attempt=0
+    while [ ! -s "$case_dir/poll-sleep-pid" ] && [ "$attempt" -lt 30 ]; do
+      sleep 0.1
+      attempt=$((attempt + 1))
+    done
+    [ -s "$case_dir/poll-sleep-pid" ] || fail 'watcher did not enter its poll sleep'
+    sleep_pid=$(cat "$case_dir/poll-sleep-pid")
+    background_pids="$background_pids $sleep_pid"
+    kill -s "$signal" "$launcher_pid"
+    if wait "$launcher_pid"; then launch_status=0; else launch_status=$?; fi
+    case "$signal:$launch_status" in HUP:129|INT:130|TERM:143) ;; *) fail "$signal stop exited $launch_status" ;; esac
+    [ "$(cat "$state_dir/phase.txt")" = stopped ] || fail "$signal stop did not record cancellation"
+    [ ! -e "$case_dir/calls" ] || fail "$signal stop queued a callback that could re-arm"
+    attempt=0
+    while kill -0 "$sleep_pid" 2>/dev/null && [ "$attempt" -lt 30 ]; do
+      sleep 0.1
+      attempt=$((attempt + 1))
+    done
+    if kill -0 "$sleep_pid" 2>/dev/null; then fail "$signal stop left the polling sleep alive"; fi
+    background_pids=
+  done
+  echo 'ok: explicit HUP, INT, and TERM stops cancel polling sleep and queue no recovery or re-arm callback'
+}
+
+recovery_health() {
+  fixture recovery-health
+  cp "$handoff" "$case_dir/handled-handoff"
+  rm "$handoff"
+  run_launcher
+  [ "$launch_status" -eq 2 ] || fail 'initial missing handoff was not reported'
+  first_run=$(cat "$state_dir/current-run.txt")
+  cp "$case_dir/handled-handoff" "$handoff"
+  cat > "$case_dir/bin/sleep" <<'SH'
+#!/bin/sh
+if [ ! -e "$CODEX_TEST_CASE/completed-interval" ]; then
+  : > "$CODEX_TEST_CASE/completed-interval"
+  exit 0
+fi
+printf '%s\n' "$$" > "$CODEX_TEST_CASE/poll-sleep-pid"
+exec /bin/sleep 30
+SH
+  PATH="$case_dir/bin:$PATH" "$launcher" "$thread" "$handoff" "$cursor" "$state_dir" \
+    > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  launcher_pid=$!
+  background_pids="$launcher_pid"
+  attempt=0
+  while [ ! -s "$case_dir/poll-sleep-pid" ] && [ "$attempt" -lt 30 ]; do
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+  [ -s "$case_dir/poll-sleep-pid" ] || fail 'restored handoff did not complete a quiet polling interval'
+  background_pids="$background_pids $(cat "$case_dir/poll-sleep-pid")"
+  quiet_run=$(cat "$state_dir/current-run.txt")
+  [ -s "$quiet_run/watcher-ready.txt" ] || fail 'quiet polling interval was not recorded'
+  kill "$launcher_pid"
+  if wait "$launcher_pid"; then fail 'stopped quiet launcher exited successfully'; else
+    [ "$?" -eq 143 ] || fail 'quiet launcher did not stop on TERM'
+  fi
+  background_pids=
+  [ ! -e "$state_dir/recovery-run.txt" ] || fail 'completed quiet polling interval retained the old failure incident'
+  rm "$handoff"
+  run_launcher
+  [ "$launch_status" -eq 2 ] || fail 'later missing handoff was not reported'
+  [ "$(wc -l < "$case_dir/calls" | tr -d '[:space:]')" -eq 2 ] || fail 'healthy quiet re-arm suppressed a later identical incident'
+  latest_run=$(cat "$state_dir/current-run.txt")
+  cmp -s "$first_run/failure-key.txt" "$latest_run/failure-key.txt" || fail 'later missing handoff was not the same-shaped failure'
+  echo 'ok: a restored quiet handoff completes recovery and permits a later identical missing-file incident'
+}
+
+watchdog_cancellation() {
+  fixture watchdog-cancellation
+  ready
+  export CLODBALL_ACK_TIMEOUT=30
+  cat > "$case_dir/bin/sleep" <<'SH'
+#!/bin/sh
+printf '%s\n' "$$" > "$CODEX_TEST_CASE/ack-sleep-pid"
+exec /bin/sleep 30
+SH
+  PATH="$case_dir/bin:$PATH" "$launcher" "$thread" "$handoff" "$cursor" "$state_dir" \
+    > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  launcher_pid=$!
+  background_pids="$launcher_pid"
+  attempt=0
+  while [ ! -s "$case_dir/ack-sleep-pid" ] && [ "$attempt" -lt 30 ]; do
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+  [ -s "$case_dir/ack-sleep-pid" ] || fail 'launcher did not enter its acknowledgement wait'
+  ack_sleep_pid=$(cat "$case_dir/ack-sleep-pid")
+  background_pids="$background_pids $ack_sleep_pid"
+  kill "$launcher_pid"
+  attempt=0
+  while kill -0 "$launcher_pid" 2>/dev/null && [ "$attempt" -lt 30 ]; do
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+  if kill -0 "$launcher_pid" 2>/dev/null; then fail 'explicit stop waited for the acknowledgement sleep interval'; fi
+  if wait "$launcher_pid"; then fail 'stopped acknowledgement monitor exited successfully'; else
+    [ "$?" -eq 143 ] || fail 'acknowledgement monitor did not stop on TERM'
+  fi
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'stopping the acknowledgement monitor queued another callback'
+  if kill -0 "$ack_sleep_pid" 2>/dev/null; then fail 'stopped acknowledgement monitor left its sleep alive'; fi
+  background_pids=
+  echo 'ok: explicit stop cancels acknowledgement sleep and queues no additional callback'
 }
 
 queue_failure() {
@@ -198,11 +433,10 @@ state_reuse() {
   rm "$handoff"
   run_launcher
   [ "$launch_status" -eq 2 ] || fail 'second launch did not report watcher failure'
-  [ "$(cat "$state_dir/phase.txt")" = watcher-failed ] || fail 'second launch retained an old phase'
-  [ ! -s "$state_dir/queue.out" ] || fail 'failed new launch retained an old queue confirmation'
-  [ ! -s "$state_dir/queue.err" ] || fail 'failed new launch retained an old queue diagnostic'
-  [ ! -e "$state_dir/expected-queue.txt" ] || fail 'failed new launch retained an old expected confirmation'
-  [ "$(cat "$case_dir/calls")" = call ] || fail 'second launch queued another check'
+  [ "$(cat "$state_dir/phase.txt")" = queued ] || fail 'second launch did not queue its watcher failure notification'
+  [ ! -s "$state_dir/queue.err" ] || fail 'new launch retained an old queue diagnostic'
+  [ "$(wc -l < "$case_dir/calls" | tr -d '[:space:]')" -eq 2 ] || fail 'second launch did not queue one failure notification'
+  grep -Fq "\$clodBall check: watcher failed (exit 2)" "$case_dir/args" || fail 'new launch retained an old queued message'
   [ "$(cat "$state_dir/current-run.txt")" != "$first_run" ] || fail 'second launch reused an archive'
   cmp -s "$first_run/queue.out" "$case_dir/first-receipt" || fail 'rearm destroyed the archived queue receipt'
   echo 'ok: a reused state directory clears the latest view and preserves timestamped launch archives'
@@ -441,10 +675,13 @@ unexpected_poll() {
   fixture unexpected-poll
   run_launcher
   [ "$launch_status" -eq 2 ] || fail 'unexpected polling was not stopped'
-  [ "$(cat "$state_dir/phase.txt")" = watcher-failed ] || fail 'unexpected polling did not report watcher failure'
+  [ "$(cat "$state_dir/phase.txt")" = queued ] || fail 'unexpected polling did not queue its failure notification'
   [ "$(cat "$case_dir/sleeps")" = 30 ] || fail 'unexpected polling did not stop on its first sleep'
-  [ ! -e "$case_dir/calls" ] || fail 'unexpected polling still queued a check'
-  echo 'ok: unexpected polling fails immediately in the fixture instead of sleeping indefinitely'
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'unexpected polling did not queue one failure notification'
+  grep -Fq 'sleep failed' "$state_dir/wake.err" || fail 'failed poll sleep produced no diagnostic'
+  run_launcher
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'permanently failing sleep reset duplicate suppression'
+  echo 'ok: failed poll sleeps report diagnostics and retain one notification for a persistent fault'
 }
 
 invalid_rearm() {
@@ -473,6 +710,12 @@ case "${1:-all}" in
   stall-wake) stall_wake ;;
   watcher-failure) watcher_failure ;;
   watcher-receipt) watcher_receipt ;;
+  recovery-dedup) recovery_dedup ;;
+  recovery-queue) recovery_queue ;;
+  unexpected-kill) unexpected_kill ;;
+  cancellation) cancellation ;;
+  recovery-health) recovery_health ;;
+  watchdog-cancellation) watchdog_cancellation ;;
   queue-failure) queue_failure ;;
   queue-receipt) queue_receipt ;;
   state-reuse) state_reuse ;;
@@ -484,6 +727,6 @@ case "${1:-all}" in
   uppercase-thread) uppercase_thread ;;
   unexpected-poll) unexpected_poll ;;
   invalid-rearm) invalid_rearm ;;
-  all) success; stall_wake; watcher_failure; watcher_receipt; queue_failure; queue_receipt; state_reuse; acknowledgements; uncertain_acknowledgements; watchdog; tmux_rearm; invalid_thread; uppercase_thread; unexpected_poll; invalid_rearm ;;
+  all) success; stall_wake; watcher_failure; watcher_receipt; recovery_dedup; recovery_queue; cancellation; unexpected_kill; recovery_health; watchdog_cancellation; queue_failure; queue_receipt; state_reuse; acknowledgements; uncertain_acknowledgements; watchdog; tmux_rearm; invalid_thread; uppercase_thread; unexpected_poll; invalid_rearm ;;
   *) fail "unknown test: $1" ;;
 esac

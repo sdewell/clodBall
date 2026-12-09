@@ -1,0 +1,129 @@
+#!/usr/bin/env perl
+# Buffer one body, generate its header, and append the complete entry once.
+use strict;
+use warnings;
+use Encode qw(decode encode FB_CROAK LEAVE_SRC);
+use Errno qw(EINTR);
+use Fcntl qw(:flock O_RDONLY O_RDWR O_APPEND O_CREAT SEEK_END);
+use File::Basename qw(basename dirname);
+use POSIX qw(strftime);
+
+sub fail {
+    die "clodball-append: $_[0]\n";
+}
+
+sub as_bytes {
+    my ($text) = @_;
+    return utf8::is_utf8($text) ? encode('UTF-8', $text, FB_CROAK) : $text;
+}
+
+sub read_all {
+    my ($input) = @_;
+    my $contents = '';
+    while (1) {
+        my $bytes = sysread($input, my $buffer, 65536);
+        if (!defined $bytes) {
+            next if $! == EINTR;
+            fail("cannot read body: $!");
+        }
+        last if $bytes == 0;
+        $contents .= $buffer;
+    }
+    return $contents;
+}
+
+if (@ARGV && $ARGV[0] eq '--snapshot') {
+    @ARGV == 2 or fail('supply --snapshot and an absolute handoff path');
+    my $handoff = $ARGV[1];
+    $handoff =~ m{\A/} or fail('handoff path must be absolute');
+    sysopen my $file, $handoff, O_RDONLY
+        or fail("cannot open handoff $handoff for snapshot: $!");
+    -f $file or fail("handoff must be a regular file: $handoff");
+    binmode $file, ':raw' or fail("cannot set raw snapshot input: $!");
+    binmode STDOUT, ':raw' or fail("cannot set raw snapshot output: $!");
+    flock($file, LOCK_SH) or fail("cannot lock handoff $handoff for snapshot: $!");
+    $SIG{PIPE} = 'IGNORE';
+    while (1) {
+        my $bytes = sysread($file, my $buffer, 65536);
+        if (!defined $bytes) {
+            next if $! == EINTR;
+            fail("cannot read snapshot input: $!");
+        }
+        last if $bytes == 0;
+        my $offset = 0;
+        while ($offset < $bytes) {
+            my $written = syswrite(\*STDOUT, $buffer, $bytes - $offset, $offset);
+            if (!defined $written) {
+                next if $! == EINTR;
+                fail("cannot write snapshot output: $!");
+            }
+            $written > 0 or fail('cannot write snapshot output: zero-byte write');
+            $offset += $written;
+        }
+    }
+    close $file or fail("cannot close snapshot input: $!");
+    close STDOUT or fail("cannot finish snapshot output: $!");
+    exit 0;
+}
+
+@ARGV == 4 || @ARGV == 5
+    or fail('supply absolute handoff path, sender, recipient, title, and optional body file');
+my ($handoff, $sender, $recipient, $title, $body_path) = @ARGV;
+$title = as_bytes($title);
+$handoff =~ m{\A/} or fail('handoff path must be absolute');
+$sender =~ /\A(?:claude|cx|agy)\z/ or fail('sender must be claude, cx, or agy');
+$recipient =~ /\A(?:claude|cx|agy)\z/ or fail('recipient must be claude, cx, or agy');
+length $title && $title !~ /[\r\n\0]/ or fail('title must be one nonempty line');
+my $input = \*STDIN;
+if (defined $body_path) {
+    open $input, '<:raw', $body_path or fail("cannot open body $body_path: $!");
+}
+binmode $input, ':raw' or fail("cannot set raw body input: $!");
+binmode STDOUT, ':raw' or fail("cannot set raw output: $!");
+my $body = read_all($input);
+length $body or fail('body must contain text');
+my ($title_text, $body_text);
+eval {
+    $title_text = decode('UTF-8', $title, FB_CROAK | LEAVE_SRC);
+    $body_text = decode('UTF-8', $body, FB_CROAK | LEAVE_SRC);
+    1;
+} or fail('title or body contains invalid UTF-8; handoff was not changed');
+$title_text !~ /\A\s|\s\z/ or fail('title must have no leading or trailing whitespace');
+$body_text =~ /\S/ or fail('body must contain non-whitespace text');
+index($body, "\0") < 0 or fail('body must contain no NUL bytes');
+$body_text !~ /^## (?:claude|cx|agy) \x{2192} /m
+    or fail('body contains a protocol entry header; append each entry separately');
+$body .= "\n" unless $body =~ /\n\z/;
+
+# Append mode preserves writes through descriptors that older callers opened.
+# Helper writers share this inode lock, which the kernel releases on exit.
+sysopen my $file, $handoff, O_RDWR | O_APPEND | O_CREAT, 0666
+    or fail("cannot open handoff $handoff for append: $!");
+binmode $file, ':raw' or fail("cannot set raw handoff mode: $!");
+-f $file or fail("handoff must be a regular file: $handoff");
+flock($file, LOCK_EX) or fail("cannot lock handoff $handoff: $!");
+my $size = (stat $file)[7];
+defined $size or fail("cannot inspect handoff $handoff: $!");
+my $prefix;
+if ($size == 0) {
+    my $directory = dirname($handoff);
+    my $name = basename($directory);
+    $name = basename(dirname($directory)) if $name eq '.review';
+    $name = as_bytes($name);
+    $prefix = "# Handoff — $name\n\n";
+} else {
+    defined sysseek($file, -1, SEEK_END) or fail("cannot seek handoff $handoff: $!");
+    my $bytes = sysread($file, my $last_byte, 1);
+    defined $bytes && $bytes == 1 or fail("cannot read final handoff byte: $!");
+    $prefix = $last_byte eq "\n" ? "\n" : "\n\n";
+}
+my $stamp = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime);
+my $entry = "$prefix## $sender → $recipient: $title — $stamp\n\n$body";
+my $length = length $entry;
+my $written = syswrite($file, $entry);
+defined $written
+    or fail("append failed: $!; inspect $handoff before retrying");
+$written == $length
+    or fail("short write ($written of $length bytes); inspect $handoff before retrying");
+close $file or fail("entry was written but close failed: $!; inspect $handoff before retrying");
+print "$stamp\n" or fail("entry was written but timestamp receipt failed: $!");

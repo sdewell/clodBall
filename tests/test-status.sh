@@ -189,6 +189,37 @@ acknowledgements() {
   echo 'ok: current and archived runs show explicit acknowledgements and preserve historical alerts without writing or queueing'
 }
 
+alerts() {
+  fixture alerts
+  printf '%s\n' "$state_dir" > "$state_dir/run-path.txt"
+  printf 'queued\n' > "$state_dir/phase.txt"
+  printf 'watcher exited 2; inspect wake.err\nno started acknowledgement observed within 300 seconds' > "$state_dir/alert.txt"
+  run_status "$handoff" "$state_dir"
+  has '  alert: watcher exited 2; inspect wake.err'
+  has '  alert: no started acknowledgement observed within 300 seconds'
+  [ "$(grep -c '^  alert: ' "$case_dir/out")" -eq 2 ] || fail 'status did not print both alerts exactly once'
+  echo 'ok: watcher failure and later acknowledgement timeout alerts are both reported'
+}
+
+watcher_recovery() {
+  fixture watcher-recovery
+  printf '%s\n' "$state_dir" > "$state_dir/run-path.txt"
+  printf '2\n' > "$state_dir/watcher-status.txt"
+  printf 'watcher failed with exit 2; queuing one recovery check\n' > "$state_dir/alert.txt"
+  for phase in queued queue-failed queue-outcome-uncertain; do
+    printf '%s\n' "$phase" > "$state_dir/phase.txt"
+    run_status "$handoff" "$state_dir"
+    has '  watcher exit: 2'
+    has '  alert: watcher failed with exit 2; queuing one recovery check'
+    case "$phase" in
+      queued) has '  note: launcher exited; inspect acknowledgement receipts and alerts' ;;
+      queue-failed) has '  note: queue failed; inspect queue.err before retrying' ;;
+      queue-outcome-uncertain) has '  note: queue outcome uncertain; inspect queue.out before retrying' ;;
+    esac
+  done
+  echo 'ok: recorded watcher exit survives queued, failed, and uncertain recovery notification phases'
+}
+
 missing_evidence() {
   fixture missing
   rm "$handoff"
@@ -314,6 +345,40 @@ same_stamp() {
   echo 'ok: same-stamp Re matches are reported as ambiguous'
 }
 
+malformed_bytes() {
+  fixture malformed-bytes
+  utf8_locale=
+  locale -a > "$case_dir/locales"
+  while IFS= read -r candidate; do
+    if charmap=$(LC_ALL="$candidate" locale charmap 2>/dev/null); then
+      case "$charmap" in UTF-8|UTF8) utf8_locale=$candidate; break ;; esac
+    fi
+  done < "$case_dir/locales"
+  [ -n "$utf8_locale" ] || fail 'malformed-byte test requires an available UTF-8 locale'
+  {
+    printf '## claude → cx: kickoff — 2026-03-01T09:00:00Z\n\nAsk: Cx, start\nBall: cx\n\n'
+    printf '## cx → claude: damaged progress — 2026-03-01T09:05:00Z\n\nDone: truncated character \377\nAsk: none\nBall: cx\n\n'
+    printf '## claude → cx: review — 2026-03-01T09:10:00Z\n\nAsk: Cx, inspect the result\nBall: cx\n'
+  } >> "$handoff"
+  printf '%s\n' "$state_dir" > "$state_dir/run-path.txt"
+  printf 'queued\n' > "$state_dir/phase.txt"
+  printf '2\n' > "$state_dir/watcher-status.txt"
+  printf 'watcher failed; inspect wake.err\n' > "$state_dir/alert.txt"
+  find "$case_dir/world" -type f -exec cksum {} + | sort > "$case_dir/before"
+  LC_ALL="$utf8_locale" run_status "$handoff" "$state_dir"
+  [ "$run_code" -eq 0 ] || fail "malformed-byte run exited $run_code"
+  has 'Kickoff: 2026-03-01T09:00:00Z'
+  has 'Last entry cx: damaged progress 2026-03-01T09:05:00Z'
+  has 'Last entry claude: review 2026-03-01T09:10:00Z'
+  has 'Request for cx: 2026-03-01T09:10:00Z review — cited in cx'"'"'s Re: no; later cx entry: no'
+  has '  alert: watcher failed; inspect wake.err'
+  [ ! -s "$case_dir/err" ] || fail "malformed-byte run printed a parser error: $(cat "$case_dir/err")"
+  find "$case_dir/world" -type f -exec cksum {} + | sort > "$case_dir/after"
+  cmp -s "$case_dir/before" "$case_dir/after" || fail 'malformed-byte status changed evidence'
+  [ ! -e "$marker" ] || fail 'malformed-byte status called codex'
+  echo 'ok: malformed handoff bytes preserve requests, alerts, and exact evidence under a UTF-8 locale'
+}
+
 read_only() {
   fixture read-only
   printf 'queued\n' > "$state_dir/phase.txt"
@@ -353,14 +418,17 @@ case "${1:-all}" in
   queued) queued ;;
   uncertain) uncertain ;;
   acknowledgements) acknowledgements ;;
+  alerts) alerts ;;
+  watcher-recovery) watcher_recovery ;;
   missing) missing_evidence ;;
   skill-installs) skill_installs ;;
   requests) requests ;;
   kickoff-owners) kickoff_owners ;;
   multi-ask) multi_ask ;;
   same-stamp) same_stamp ;;
+  malformed-bytes) malformed_bytes ;;
   read-only) read_only ;;
   bad-args) bad_args ;;
-  all) live; duplicate; stale; live_launcher; ps_failed; queued; uncertain; acknowledgements; missing_evidence; skill_installs; requests; kickoff_owners; multi_ask; same_stamp; read_only; bad_args ;;
+  all) live; duplicate; stale; live_launcher; ps_failed; queued; uncertain; acknowledgements; alerts; watcher_recovery; missing_evidence; skill_installs; requests; kickoff_owners; multi_ask; same_stamp; malformed_bytes; read_only; bad_args ;;
   *) fail "unknown test: $1" ;;
 esac

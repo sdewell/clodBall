@@ -57,6 +57,7 @@ thread=$1
 handoff=$2
 cursor=$3
 state_dir=$4
+launch_dir=$state_dir
 case "$state_dir" in /*) ;; *) die 'state directory must be absolute' ;; esac
 mkdir -p "$state_dir/runs"
 run_dir=$(mktemp -d "$state_dir/runs/run.XXXXXXXX")
@@ -82,18 +83,51 @@ case "$cursor" in ''|*[!0-9]*) die 'saved cursor must be a nonnegative integer' 
 ack_timeout=${CLODBALL_ACK_TIMEOUT:-300}
 case "$ack_timeout" in ''|*[!0-9]*) die 'acknowledgement timeout must be a nonnegative integer' ;; esac
 scripts=$(cd -- "$(dirname -- "$0")" && pwd -P)
+watcher_pid=
+monitor_pid=
+record_healthy_poll() {
+  if [ -n "$watcher_pid" ] && [ -f "$state_dir/watcher-ready.txt" ]; then
+    printf '%s\n' "$watcher_pid" > "$state_dir/expected-ready.txt"
+    cmp -s "$state_dir/expected-ready.txt" "$state_dir/watcher-ready.txt" || die 'unexpected watcher readiness marker'
+    rm -f "$launch_dir/recovery-run.txt"
+  fi
+}
+# Invoked by the signal traps below.
+# shellcheck disable=SC2329
+cancel_launcher() {
+  trap '' HUP INT TERM
+  printf '%s\n' stopped > "$state_dir/phase.txt"
+  for owned_pid in $watcher_pid $monitor_pid; do
+    kill "$owned_pid" 2>/dev/null || :
+    wait "$owned_pid" 2>/dev/null || :
+  done
+  record_healthy_poll
+  exit "$1"
+}
+trap 'cancel_launcher 129' HUP
+trap 'cancel_launcher 130' INT
+trap 'cancel_launcher 143' TERM
 printf '%s\n' watching > "$state_dir/phase.txt"
-if "$scripts/clodball-watch" cx "$handoff" "$cursor" > "$state_dir/wake.out" 2> "$state_dir/wake.err"; then
+watcher_status=0
+recovery_status=0
+failure_summary=
+CLODBALL_READY_FILE="$state_dir/watcher-ready.txt" "$scripts/clodball-watch" cx "$handoff" "$cursor" \
+  > "$state_dir/wake.out" 2> "$state_dir/wake.err" &
+watcher_pid=$!
+if wait "$watcher_pid"; then
   :
 else
-  result=$?
-  printf '%s\n' watcher-failed > "$state_dir/phase.txt"
-  echo "clodball-codex: watcher failed; see $state_dir/wake.err" >&2
-  exit "$result"
+  watcher_status=$?
+  recovery_status=$watcher_status
+  failure_summary="watcher failed with exit $watcher_status"
 fi
+record_healthy_poll
+watcher_pid=
 printf 'clodball: new entry for cx in %s\n' "$handoff" > "$state_dir/expected-wake.txt"
 check_kind='new entry'
-if ! cmp -s "$state_dir/expected-wake.txt" "$state_dir/wake.out"; then
+if [ "$watcher_status" -ne 0 ]; then
+  check_kind="watcher failed (exit $watcher_status)"
+elif ! cmp -s "$state_dir/expected-wake.txt" "$state_dir/wake.out"; then
   # The watcher names its limit on the stall line; carry it into the message
   # so the delayed check re-tests the limit that fired.
   IFS= read -r wake_line < "$state_dir/wake.out" || wake_line=
@@ -102,11 +136,41 @@ if ! cmp -s "$state_dir/expected-wake.txt" "$state_dir/wake.out"; then
   case "$stall_minutes" in ''|*[!0-9]*) stall_minutes=0 ;; esac
   printf 'clodball: stall suspected for cx in %s (limit %s minutes)\n' "$handoff" "$stall_minutes" > "$state_dir/expected-wake.txt"
   if ! cmp -s "$state_dir/expected-wake.txt" "$state_dir/wake.out"; then
-    printf '%s\n' invalid-wake-output > "$state_dir/phase.txt"
-    echo "clodball-codex: unexpected watcher output; see $state_dir/wake.out" >&2
-    exit 2
+    recovery_status=2
+    failure_summary='watcher returned invalid wake output'
+    check_kind='watcher failed (invalid wake output)'
+  else
+    check_kind="stall suspected (limit $stall_minutes minutes)"
   fi
-  check_kind="stall suspected (limit $stall_minutes minutes)"
+fi
+if [ "$recovery_status" -ne 0 ]; then
+  printf '%s\n' "$watcher_status" > "$state_dir/watcher-status.txt"
+  {
+    printf '%s\n' "$thread" "$handoff" "$cursor" "$watcher_status" "$failure_summary"
+    cksum < "$state_dir/wake.out"
+    cksum < "$state_dir/wake.err"
+  } > "$state_dir/failure-key.txt"
+  previous_recovery=
+  if [ -r "$launch_dir/recovery-run.txt" ]; then
+    IFS= read -r previous_recovery < "$launch_dir/recovery-run.txt" || previous_recovery=
+  fi
+  if [ -n "$previous_recovery" ] && [ -r "$previous_recovery/failure-key.txt" ]; then
+    if cmp -s "$state_dir/failure-key.txt" "$previous_recovery/failure-key.txt"; then
+      printf '%s\n' recovery-already-queued > "$state_dir/phase.txt"
+      printf '%s %s; recovery already queued in %s; retaining diagnostics without another notification\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$failure_summary" "$previous_recovery" > "$state_dir/alert.txt"
+      printf 'clodball-codex: %s\n' "$(cat "$state_dir/alert.txt")" >&2
+      exit "$recovery_status"
+    else
+      result=$?
+      [ "$result" -eq 1 ] || die 'could not compare the previous recovery failure'
+    fi
+  fi
+  printf '%s %s; diagnostics in %s/wake.out and wake.err; queuing one recovery check\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$failure_summary" "$state_dir" > "$state_dir/alert.txt"
+  printf 'clodball-codex: %s\n' "$(cat "$state_dir/alert.txt")" >&2
+else
+  rm -f "$launch_dir/recovery-run.txt"
 fi
 printf '%s\n' queuing > "$state_dir/phase.txt"
 date -u +%Y-%m-%dT%H:%M:%SZ > "$state_dir/queue-requested-at.txt"
@@ -115,12 +179,34 @@ quoted_run=$(shell_quote "$run_dir")
 message="\$clodBall check: $check_kind in $handoff
 Before reading the snapshot, run: $quoted_launcher ack started $quoted_run
 After successfully handling the snapshot and saving its cursor, before re-arming, run: $quoted_launcher ack handled $quoted_run"
+if [ "$recovery_status" -ne 0 ]; then
+  message="\$clodBall check: $check_kind in $handoff
+Before handling this recovery, run: $quoted_launcher ack started $quoted_run
+Before reporting or re-arming, verify $launch_dir/recovery-run.txt still names $run_dir. If it was cleared or replaced, acknowledge handled and stop this superseded recovery.
+Report the watcher failure to the user and inspect $state_dir/wake.out and $state_dir/wake.err.
+Read a new snapshot. If the snapshot is shorter than the saved cursor, reconcile requests from the current kickoff, or the beginning if there is no kickoff.
+If reading or handling the snapshot fails, retain the saved cursor $cursor and leave handled absent.
+After successfully handling the snapshot, save its complete line count as the cursor, then run: $quoted_launcher ack handled $quoted_run
+Re-arm only after the fault is resolved and the collaboration remains active, using the successfully handled snapshot cursor. If the fault persists, report it and use the documented fallback. A user stop or confirmed closure ends recovery."
+fi
+if [ "$recovery_status" -ne 0 ]; then
+  printf '%s\n' "$run_dir" > "$launch_dir/recovery-run.txt"
+fi
 if codex queue --thread "$thread" --message "$message" > "$state_dir/queue.out" 2> "$state_dir/queue.err"; then
   :
 else
   result=$?
   printf '%s\n' queue-failed > "$state_dir/phase.txt"
-  echo "clodball-codex: queue failed; see $state_dir/queue.err" >&2
+  if [ "$recovery_status" -ne 0 ]; then
+    if [ -n "$previous_recovery" ]; then
+      printf '%s\n' "$previous_recovery" > "$launch_dir/recovery-run.txt"
+    else
+      rm -f "$launch_dir/recovery-run.txt"
+    fi
+    echo "clodball-codex: recovery notification queue failed with exit $result; watcher remains stopped; see $state_dir/queue.err" >&2
+  else
+    echo "clodball-codex: queue failed; see $state_dir/queue.err" >&2
+  fi
   exit "$result"
 fi
 queue_valid=0
@@ -148,10 +234,19 @@ while [ ! -s "$state_dir/started-at.txt" ]; do
     # Re-read at the deadline: an acknowledgement may have arrived during the poll.
     [ ! -s "$state_dir/started-at.txt" ] || break
     printf '%s no started acknowledgement observed within %s seconds; the thread may still be busy\n' \
-      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ack_timeout" > "$state_dir/alert.txt"
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ack_timeout" >> "$state_dir/alert.txt"
     printf 'clodball-codex: %s; see %s\n' "$(cat "$state_dir/alert.txt")" "$state_dir" >&2
     break
   fi
   [ "$remaining" -le 30 ] || remaining=30
-  sleep "$remaining"
+  sleep "$remaining" &
+  monitor_pid=$!
+  if wait "$monitor_pid"; then
+    monitor_pid=
+  else
+    result=$?
+    echo "clodball-codex: acknowledgement sleep failed with exit $result; stopping monitor for $state_dir" >&2
+    exit "$result"
+  fi
 done
+exit "$recovery_status"
