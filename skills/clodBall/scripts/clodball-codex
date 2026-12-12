@@ -1,9 +1,10 @@
 #!/bin/sh
-# Queue one check after the packaged watcher wakes (new entry or stall suspected); the completed check re-arms.
+# Queue one check after the packaged watcher wakes; the completed check re-arms.
 # Usage: clodball-codex <thread-uuid> <absolute-handoff> <saved-cursor> <absolute-state-dir>
 #        clodball-codex ack <started|handled> <absolute-run-dir>
 # The caller owns the state directory and prevents overlapping launches.
 # CLODBALL_ACK_TIMEOUT sets the start acknowledgement timeout in seconds (default 300).
+# CLODBALL_BASELINE is inherited by the watcher from the handled snapshot.
 # A timeout records an alert; it never queues again or changes queue success to failure.
 # Exit 2 means invalid arguments or an unverified receipt; child failures retain their status.
 set -eu
@@ -128,19 +129,38 @@ check_kind='new entry'
 if [ "$watcher_status" -ne 0 ]; then
   check_kind="watcher failed (exit $watcher_status)"
 elif ! cmp -s "$state_dir/expected-wake.txt" "$state_dir/wake.out"; then
-  # The watcher names its limit on the stall line; carry it into the message
-  # so the delayed check re-tests the limit that fired.
   IFS= read -r wake_line < "$state_dir/wake.out" || wake_line=
-  stall_minutes=${wake_line##*"(limit "}
-  stall_minutes=${stall_minutes%" minutes)"}
-  case "$stall_minutes" in ''|*[!0-9]*) stall_minutes=0 ;; esac
-  printf 'clodball: stall suspected for cx in %s (limit %s minutes)\n' "$handoff" "$stall_minutes" > "$state_dir/expected-wake.txt"
+  case "$wake_line" in
+    "clodball: handoff changed before line $cursor for cx in $handoff")
+      printf 'clodball: handoff changed before line %s for cx in %s\n' "$cursor" "$handoff" > "$state_dir/expected-wake.txt"
+      check_kind="handoff changed before line $cursor"
+      ;;
+    'clodball: malformed entry at line '*" for cx in $handoff")
+      malformed_line=${wake_line#'clodball: malformed entry at line '}
+      malformed_line=${malformed_line%" for cx in $handoff"}
+      case "$malformed_line" in
+        ''|*[!0-9]*) malformed_line=0 ;;
+      esac
+      case "$malformed_line" in
+        *[1-9]*)
+          printf 'clodball: malformed entry at line %s for cx in %s\n' "$malformed_line" "$handoff" > "$state_dir/expected-wake.txt"
+          check_kind="malformed entry at line $malformed_line"
+          ;;
+      esac
+      ;;
+    *)
+      # Carry the watcher’s stall limit into the delayed check.
+      stall_minutes=${wake_line##*"(limit "}
+      stall_minutes=${stall_minutes%" minutes)"}
+      case "$stall_minutes" in ''|*[!0-9]*) stall_minutes=0 ;; esac
+      printf 'clodball: stall suspected for cx in %s (limit %s minutes)\n' "$handoff" "$stall_minutes" > "$state_dir/expected-wake.txt"
+      check_kind="stall suspected (limit $stall_minutes minutes)"
+      ;;
+  esac
   if ! cmp -s "$state_dir/expected-wake.txt" "$state_dir/wake.out"; then
     recovery_status=2
     failure_summary='watcher returned invalid wake output'
     check_kind='watcher failed (invalid wake output)'
-  else
-    check_kind="stall suspected (limit $stall_minutes minutes)"
   fi
 fi
 if [ "$recovery_status" -ne 0 ]; then
@@ -179,6 +199,16 @@ quoted_run=$(shell_quote "$run_dir")
 message="\$clodBall check: $check_kind in $handoff
 Before reading the snapshot, run: $quoted_launcher ack started $quoted_run
 After successfully handling the snapshot and saving its cursor, before re-arming, run: $quoted_launcher ack handled $quoted_run"
+case "$check_kind" in
+  'handoff changed before line '*)
+    message="$message
+The previously handled prefix changed. Read the snapshot and reconcile requests from the current kickoff, or the beginning if there is no kickoff, including entries before the saved cursor $cursor. Preserve the handoff and report the rewrite to the user."
+    ;;
+  'malformed entry at line '*)
+    message="$message
+Inspect the malformed text at line $malformed_line, report the diagnostic to the user, and reconcile any readable requests in the snapshot. Preserve the handoff."
+    ;;
+esac
 if [ "$recovery_status" -ne 0 ]; then
   message="\$clodBall check: $check_kind in $handoff
 Before handling this recovery, run: $quoted_launcher ack started $quoted_run

@@ -34,7 +34,7 @@ fixture() {
   case_dir="$tmp/$1"
   mkdir -p "$case_dir/bin" "$case_dir/skill/scripts" "$case_dir/state dir"
   [ -x "$launcher_source" ] || fail 'packaged launcher is missing or not executable'
-  cp "$launcher_source" "$(dirname "$launcher_source")/clodball-watch" "$case_dir/skill/scripts/"
+  cp "$launcher_source" "$(dirname "$launcher_source")/clodball-watch" "$(dirname "$launcher_source")/clodball-append" "$case_dir/skill/scripts/"
   launcher="$case_dir/skill/scripts/clodball-codex"
   handoff="$case_dir/shared \\backslash handoff.md"
   state_dir="$case_dir/state dir"
@@ -164,6 +164,66 @@ SH
   grep -Fq "$run_dir/wake.out" "$case_dir/args" || fail 'malformed receipt notification does not point to the evidence'
   grep -Fq 'invalid wake output' "$run_dir/alert.txt" || fail 'malformed receipt produced no retained alert'
   echo 'ok: extra watcher output is retained and queues one diagnostic recovery callback while refusing a normal check'
+}
+
+rewrite_wake() {
+  fixture rewrite-wake
+  export CLODBALL_BASELINE
+  CLODBALL_BASELINE=$(cksum < "$handoff")
+  sed 's/handled/changed/' "$handoff" > "$case_dir/replacement"
+  mv "$case_dir/replacement" "$handoff"
+  run_launcher
+  [ "$launch_status" -eq 0 ] || fail "rewrite wake exited $launch_status: $(cat "$case_dir/stderr")"
+  [ "$(cat "$state_dir/phase.txt")" = queued ] || fail 'rewrite wake is not marked queued'
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'rewrite wake did not queue exactly once'
+  grep -Fxq "\$clodBall check: handoff changed before line $cursor in $handoff" "$case_dir/args" || fail 'rewrite wake lost its cursor or path'
+  grep -Fq 'reconcile requests from the current kickoff' "$case_dir/args" || fail 'rewrite check cannot recover requests before the cursor'
+  grep -Fq 'ack started' "$case_dir/args" || fail 'rewrite check lost its start acknowledgement'
+  grep -Fq 'ack handled' "$case_dir/args" || fail 'rewrite check lost its handled acknowledgement'
+  unset CLODBALL_BASELINE
+  echo 'ok: rewrite diagnostic queues one reconciliation check and preserves the handled snapshot baseline'
+}
+
+malformed_wake() {
+  fixture malformed-wake
+  bad_line=$((cursor + 1))
+  printf '### 2000-01-01T00:00:01Z — claude → cx\n- Ball: cx\n' >> "$handoff"
+  run_launcher
+  [ "$launch_status" -eq 0 ] || fail "malformed-entry wake exited $launch_status: $(cat "$case_dir/stderr")"
+  [ "$(cat "$state_dir/phase.txt")" = queued ] || fail 'malformed-entry wake is not marked queued'
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'malformed-entry wake did not queue exactly once'
+  grep -Fxq "\$clodBall check: malformed entry at line $bad_line in $handoff" "$case_dir/args" || fail 'malformed-entry wake lost its line number or path'
+  grep -Fq "Inspect the malformed text at line $bad_line" "$case_dir/args" || fail 'malformed-entry check lacks inspection instructions'
+  [ "$(cat "$state_dir/cursor.txt")" = "$cursor" ] || fail 'malformed-entry check advanced the saved cursor'
+  echo 'ok: malformed-entry diagnostic queues one check naming the offending line and preserves the cursor'
+}
+
+diagnostic_receipts() {
+  for receipt_case in rewrite-cursor rewrite-path rewrite-extra malformed-number malformed-zero malformed-agent malformed-path malformed-extra; do
+    fixture "diagnostic-$receipt_case"
+    case "$receipt_case" in
+      rewrite-cursor) receipt="clodball: handoff changed before line 999 for cx in $handoff" ;;
+      rewrite-path) receipt="clodball: handoff changed before line $cursor for cx in $handoff-other" ;;
+      rewrite-extra) receipt="clodball: handoff changed before line $cursor for cx in $handoff
+extra output" ;;
+      malformed-number) receipt="clodball: malformed entry at line x for cx in $handoff" ;;
+      malformed-zero) receipt="clodball: malformed entry at line 0 for cx in $handoff" ;;
+      malformed-agent) receipt="clodball: malformed entry at line 27 for agy in $handoff" ;;
+      malformed-path) receipt="clodball: malformed entry at line 27 for cx in $handoff-other" ;;
+      malformed-extra) receipt="clodball: malformed entry at line 27 for cx in $handoff
+extra output" ;;
+    esac
+    printf '%s\n' "$receipt" > "$case_dir/diagnostic-receipt"
+    cat > "$case_dir/skill/scripts/clodball-watch" <<'SH'
+#!/bin/sh
+cat "$CODEX_TEST_CASE/diagnostic-receipt"
+SH
+    run_launcher
+    [ "$launch_status" -eq 2 ] || fail "$receipt_case diagnostic was accepted"
+    grep -Fq "\$clodBall check: watcher failed (invalid wake output)" "$case_dir/args" || fail "$receipt_case queued a normal check"
+    [ "$(cat "$case_dir/calls")" = call ] || fail "$receipt_case did not queue one recovery check"
+  done
+  echo 'ok: diagnostic receipts reject wrong cursors, paths, agents, invalid line numbers and extra output'
 }
 
 recovery_dedup() {
@@ -710,6 +770,9 @@ case "${1:-all}" in
   stall-wake) stall_wake ;;
   watcher-failure) watcher_failure ;;
   watcher-receipt) watcher_receipt ;;
+  rewrite-wake) rewrite_wake ;;
+  malformed-wake) malformed_wake ;;
+  diagnostic-receipts) diagnostic_receipts ;;
   recovery-dedup) recovery_dedup ;;
   recovery-queue) recovery_queue ;;
   unexpected-kill) unexpected_kill ;;
@@ -727,6 +790,6 @@ case "${1:-all}" in
   uppercase-thread) uppercase_thread ;;
   unexpected-poll) unexpected_poll ;;
   invalid-rearm) invalid_rearm ;;
-  all) success; stall_wake; watcher_failure; watcher_receipt; recovery_dedup; recovery_queue; cancellation; unexpected_kill; recovery_health; watchdog_cancellation; queue_failure; queue_receipt; state_reuse; acknowledgements; uncertain_acknowledgements; watchdog; tmux_rearm; invalid_thread; uppercase_thread; unexpected_poll; invalid_rearm ;;
+  all) success; stall_wake; watcher_failure; watcher_receipt; rewrite_wake; malformed_wake; diagnostic_receipts; recovery_dedup; recovery_queue; cancellation; unexpected_kill; recovery_health; watchdog_cancellation; queue_failure; queue_receipt; state_reuse; acknowledgements; uncertain_acknowledgements; watchdog; tmux_rearm; invalid_thread; uppercase_thread; unexpected_poll; invalid_rearm ;;
   *) fail "unknown test: $1" ;;
 esac

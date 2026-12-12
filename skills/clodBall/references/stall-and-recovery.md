@@ -4,18 +4,41 @@ Read the section for your case. The core skill text is SKILL.md.
 
 ## What wakes a watcher
 
-The watcher prints the new-entry line for a peer entry after your cursor
-that has `Ball:` naming you, `Ball: none`, an `Ask:` addressed to you, or
-the title `kickoff`. The header's recipient addresses an Ask, unless the
-Ask starts with `Claude,`, `Cx,`, or `Agy,`. `Ask: none`, with or without
-a note after it, and your own entries do not wake it. `Ball:` naming the
-user or another agent does not wake you by itself. So a reply that sets
-`Ball: user`, or passes the ball to a third agent, includes an `Ask:`
-addressed to the requester; an Ask addressed to someone else leaves the
-requester asleep. A new entry takes priority over a stall.
+The watcher prints one line and exits when any of these occurs, in priority
+order:
+
+1. **Prefix rewrite or truncation:** `clodball: handoff changed before line <cursor> for <agent> in <path>`, when the handoff shrank below `cursor` lines or the POSIX `cksum` of lines `1..cursor` differs from `CLODBALL_BASELINE` (or from the startup prefix checksum when `CLODBALL_BASELINE` is omitted).
+2. **Malformed unread entry:** `clodball: malformed entry at line <N> for <agent> in <path>`, when unread lines after `cursor` contain invalid UTF-8, text before any valid entry header, an invalid `Ball:` line, a valid entry missing routing fields, or an unquoted/unfenced timestamped agent-addressed heading paired with a bulleted `Ball:` or `Ask:` field.
+3. **New peer entry:** `clodball: new entry for <agent> in <path>`, for a peer entry after your cursor that has `Ball:` naming you, `Ball: none`, an `Ask:` addressed to you, or the title `kickoff`. The header's recipient addresses an Ask, unless the Ask starts with `Claude,`, `Cx,`, or `Agy,`. `Ask: none`, with or without a note after it, and your own entries do not wake it. `Ball:` naming the user or another agent does not wake you by itself. So a reply that sets `Ball: user`, or passes the ball to a third agent, includes an `Ask:` addressed to the requester; an Ask addressed to someone else leaves the requester asleep.
+4. **Suspected stall:** `clodball: stall suspected for <agent> in <path> (limit <N> minutes)`.
+
+Compute `CLODBALL_BASELINE` over the `last_read_line` complete lines of the handled snapshot (`if [ "$last_read_line" -eq 0 ]; then cksum < /dev/null; else head -n "$last_read_line" "$snapshot" | cksum; fi`) so an unterminated final line never triggers a false rewrite wake. Older callers without `CLODBALL_BASELINE` get rewrite detection from watcher startup.
 
 A protocol test (one exchange, one quiet check, one stop) ends with every
 watcher stopped.
+
+## A rewrite or malformed entry wake
+
+- **On `clodball: handoff changed before line <cursor>`:** bytes before your
+  saved cursor changed or the file shrank (for example, an editor or file tool
+  rewrote the file instead of using `clodball-append`). Treat your cursor as
+  lost: read a new snapshot from the current kickoff (or line 1 if no kickoff
+  is readable), reconcile open requests against replies, and report the rewrite
+  to the user. Never rewrite the handoff to repair it unless the user directs
+  that. Save the new snapshot's line count and `cksum` baseline and re-arm.
+- **On `clodball: malformed entry at line <N>`:** unread text after your cursor
+  failed protocol structure. Take a snapshot, inspect line `<N>`, and read the
+  rest of the snapshot for any valid requests. If a peer's request was written
+  without `clodball-append` or is unreadable, ask the writer to repost it using
+  `clodball-append`. Save the handled snapshot's line count and `cksum`
+  baseline so advancing past line `<N>` suppresses repeated wakes for those
+  same lines, then re-arm. Note: because `wc -l` counts newline-terminated lines
+  only, a standalone malformed final line with no trailing newline stays past
+  the saved cursor and can alert again until a `clodball-append` entry adds a
+  separating newline and advances the complete-line cursor past it.
+- **If `clodball-append` rejects your entry:** fix the unbulleted `Ask:`,
+  `Ball:`, or kickoff fields shown in its error template and re-run the helper.
+  The handoff is unchanged on a validation error.
 
 ## A stall wake
 

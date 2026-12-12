@@ -65,6 +65,7 @@ wake() {
   expected=${3:-"clodball: new entry for $2 in $f"}
   if [ "$(cat "$tmp/out")" != "$expected" ] || [ "$(wc -l < "$tmp/out" | tr -d ' ')" != 1 ]; then
     echo "FAIL: unexpected watcher output"
+    cat "$tmp/out"
     exit 1
   fi
 }
@@ -506,7 +507,223 @@ malformed_bytes() {
   echo 'ok: malformed body bytes preserve quiet polling, new-entry wakes, stall wakes, and exact file contents'
 }
 
+rewrite() {
+  fixture
+  CLODBALL_BASELINE=$(cksum < "$f")
+  export CLODBALL_BASELINE
+  sed 's/kickoff/changed/' "$f" > "$tmp/replacement"
+  mv "$tmp/replacement" "$f"
+  start claude
+  wake 'rewrite between snapshot and arm was missed' claude "clodball: handoff changed before line $cursor for claude in $f"
+  unset CLODBALL_BASELINE
+  echo 'ok: handled snapshot baseline detects a rewrite before launch'
+
+  for method in inplace rename shorter double-encoded; do
+    fixture
+    start claude
+    quiet 'baseline startup before rewrite'
+    case "$method" in
+      inplace) perl -e 'open my $f, "+<:raw", $ARGV[0] or die $!; local $/; my $text = <$f>; $text =~ s/kickoff/changed/; seek $f, 0, 0 or die $!; print {$f} $text or die $!; close $f or die $!' "$f" ;;
+      rename) sed 's/kickoff/changed/' "$f" > "$tmp/replacement"; mv "$tmp/replacement" "$f" ;;
+      shorter) printf '# Handoff\n' > "$f" ;;
+      double-encoded) perl -e 'open my $f, "+<:raw", $ARGV[0] or die $!; local $/; my $text = <$f>; $text =~ s/\xe2\x86\x92/\xc3\xa2\xe2\x80\xa0\xe2\x80\x99/g; seek $f, 0, 0 or die $!; print {$f} $text or die $!; close $f or die $!' "$f" ;;
+    esac
+    wake "$method rewrite was missed" claude "clodball: handoff changed before line $cursor for claude in $f"
+  done
+  echo 'ok: fallback detects in-place, renamed, shortened, and double-encoded history'
+
+  fixture
+  cursor=0
+  CLODBALL_BASELINE=$(printf '' | cksum)
+  export CLODBALL_BASELINE
+  start claude
+  wake 'empty handled prefix failed' claude
+  unset CLODBALL_BASELINE
+  echo 'ok: zero cursor accepts an empty baseline'
+}
+
+parser_review() {
+  fixture
+  line=$(($(wc -l < "$f") + 2))
+  printf '\n### 2026-01-01T00:02Z — agy → claude\n- Ball: claude' >> "$f"
+  start claude
+  wake 'unterminated malformed routing was missed' claude "clodball: malformed entry at line $line for claude in $f"
+  echo 'ok: unterminated malformed entry wakes at its header'
+
+  fixture
+  line=$(($(wc -l < "$f") + 2))
+  printf '\n## agy → cx: third peer Ask — 2026-01-01T00:02Z\nAsk: Cx, inspect this\n- Ball: claude\n' >> "$f"
+  start claude
+  wake 'third-peer Ask hid a bulleted Ball' claude "clodball: malformed entry at line $line for claude in $f"
+  echo 'ok: third-peer Ask cannot hide bulleted routing'
+
+  printf '# Handoff\n\n## agy \303\242\342\200\240\342\200\231 claude: kickoff — 2026-01-01T00:00Z\nAsk: confirm\nBall: claude\n' > "$f"
+  cursor=0
+  start claude
+  wake 're-encoded first header was missed' claude "clodball: malformed entry at line 3 for claude in $f"
+  echo 'ok: a re-encoded first header wakes without a baseline'
+
+  fixture
+  printf '\n## cx → agy: fenced body — 2026-01-01T00:01Z\nAsk: none\nBall: cx\n\140\140\140text\nunclosed\n' >> "$f"
+  line=$(($(wc -l < "$f") + 2))
+  printf '\n## agy → cx: broken routing — 2026-01-01T00:02Z\nBall: @claude\n' >> "$f"
+  start claude
+  wake 'unread unclosed fence hid the next entry' claude "clodball: malformed entry at line $((line + 1)) for claude in $f"
+  echo 'ok: an unread unclosed fence ends at the next protocol header'
+
+  fixture
+  line=$(($(wc -l < "$f") + 4))
+  printf '\n## cx → agy: non-ASCII routing whitespace — 2026-01-01T00:02Z\nAsk: none\nBall: claude\302\240\n' >> "$f"
+  start claude
+  wake 'non-ASCII routing whitespace was accepted' claude "clodball: malformed entry at line $line for claude in $f"
+  echo 'ok: Ball whitespace matches the append helper'
+}
+
+malformed_entries() {
+  fixture
+  printf '\n## cx → agy: ordinary progress — 2026-01-01T00:01Z\n\nAsk: none\nBall: cx\n\n---\n' >> "$f"
+  line=$(($(wc -l < "$f") + 1))
+  printf '### 2026-01-01T00:02Z — agy → claude (Cc: cx)\n- Ball: claude\n- Re: previous\n' >> "$f"
+  printf '\n## cx → agy: next progress — 2026-01-01T00:03Z\n\nAsk: none\nBall: cx\n' >> "$f"
+  start claude
+  wake 'malformed entry after a valid entry was missed' claude "clodball: malformed entry at line $line for claude in $f"
+  cursor=$(wc -l < "$f" | tr -d ' ')
+  start claude
+  quiet 'handled malformed entry'
+  kill "$pid"; wait "$pid" || :; pid=
+  echo 'ok: malformed boundary wakes through valid surrounding entries and stays quiet after handling'
+
+  fixture
+  start claude
+  printf '\n## cx → agy: ordinary body — 2026-01-01T00:01Z\n\nAsk: none\nBall: cx\nOrdinary prose after Ball.\n---\n## cx → claude discussion\n- Ball: example value\n> ### 2026-01-01T00:02Z — agy → claude\n> - Ball: claude\n\140\140\140markdown\n### 2026-01-01T00:02Z — agy → claude\n- Ball: claude\n\140\140\140\n' >> "$f"
+  quiet 'ordinary post-Ball prose, separators, bullets and quoted/fenced examples'
+  kill "$pid"; wait "$pid" || :; pid=
+  echo 'ok: ordinary Markdown and examples stay quiet'
+
+  fixture
+  line=$(($(wc -l < "$f") + 2))
+  printf '\n### 2026-01-01T00:02Z — agy → claude\n- Ball: agy\n### 2026-01-01T00:03Z — agy → claude\n- Ball: agy\n### 2026-01-01T00:04Z — agy → claude\n- Ball: claude\n### 2026-01-01T00:05Z — agy → claude\n- Ball: claude\n### 2026-01-01T00:06Z — agy → claude\n- Ball: claude\n' >> "$f"
+  start claude
+  wake 'five malformed entries failed to wake' claude "clodball: malformed entry at line $line for claude in $f"
+  echo 'ok: five malformed entries report the first heading'
+
+  fixture
+  printf '\n\140\140\140markdown\n' >> "$f"
+  cursor=$(wc -l < "$f" | tr -d ' ')
+  start claude
+  printf '### 2026-01-01T00:02Z — agy → claude\n- Ball: claude\n\140\140\140\n' >> "$f"
+  quiet 'a fenced example spanning the cursor'
+  kill "$pid"; wait "$pid" || :; pid=
+  echo 'ok: fenced examples may span the handled cursor'
+
+  fixture
+  printf '\n\140\140\140markdown\n' >> "$f"
+  cursor=$(wc -l < "$f" | tr -d ' ')
+  printf '\n## cx → agy: new protocol entry — 2026-01-01T00:03Z\nAsk: none\nBall: cx\n' >> "$f"
+  line=$(($(wc -l < "$f") + 1))
+  printf '### 2026-01-01T00:04Z — agy → claude\n- Ball: claude\n' >> "$f"
+  start claude
+  wake 'old unclosed fence hid a later malformed entry' claude "clodball: malformed entry at line $line for claude in $f"
+  echo 'ok: a reserved protocol header ends a historical unclosed fence'
+}
+
+unread_bytes() {
+  fixture
+  line=$(($(wc -l < "$f") + 3))
+  printf '\n## cx → agy: progress — 2026-01-01T00:01Z\nDone: bad byte \377\nAsk: none\nBall: cx\n' >> "$f"
+  start claude
+  wake 'new invalid UTF-8 was missed' claude "clodball: malformed entry at line $line for claude in $f"
+  echo 'ok: unread invalid UTF-8 wakes with its line number'
+}
+
+missing_ball() {
+  fixture
+  line=$(($(wc -l < "$f") + 2))
+  printf '\n## agy → claude: malformed fields — 2026-01-01T00:01Z\nAsk: none\n- Ball: claude\n' >> "$f"
+  printf '\n## cx → agy: next progress — 2026-01-01T00:03Z\nAsk: none\nBall: cx\n' >> "$f"
+  start claude
+  wake 'missing Ball before next valid header was missed' claude "clodball: malformed entry at line $line for claude in $f"
+  echo 'ok: canonical entry with bulleted routing wakes at its header'
+}
+
+lock_wait() {
+  fixture
+  perl -MFcntl=:flock -e '
+    open my $file, "+<", $ARGV[0] or die $!;
+    flock($file, LOCK_EX) or die $!;
+    open my $ready, ">", $ARGV[1] or die $!;
+    print {$ready} "locked\n";
+    close $ready or die $!;
+    sleep 20;
+  ' "$f" "$tmp/locked" &
+  locker=$!
+  children=$locker
+  attempts=0
+  while [ ! -s "$tmp/locked" ] && [ "$attempts" -lt 10 ]; do
+    sleep 1
+    attempts=$((attempts + 1))
+  done
+  [ -s "$tmp/locked" ] || { echo 'FAIL: writer did not acquire the test lock'; exit 1; }
+  mkdir "$tmp/snapshots"
+  TMPDIR="$tmp/snapshots" start claude
+  sleep 1
+  kill -TERM "$pid"
+  sleep 1
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$locker"; wait "$locker" || :; children=
+    wait "$pid" || :; pid=
+    echo 'FAIL: watcher ignored TERM while waiting on the snapshot lock'
+    exit 1
+  fi
+  if wait "$pid"; then result=0; else result=$?; fi
+  pid=
+  [ "$result" -eq 143 ] || { echo "FAIL: blocked watcher cancellation exited $result"; exit 1; }
+  [ -z "$(find "$tmp/snapshots" -type f -print)" ] || { echo 'FAIL: cancelled snapshot left temporary files'; exit 1; }
+
+  TMPDIR="$tmp/snapshots" start claude 2> "$tmp/lock-error"
+  attempts=0
+  while kill -0 "$pid" 2>/dev/null && [ "$attempts" -lt 7 ]; do
+    sleep 1
+    attempts=$((attempts + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$locker"; wait "$locker" || :; children=
+    wait "$pid" || :; pid=
+    echo 'FAIL: snapshot lock wait was unbounded'
+    exit 1
+  fi
+  if wait "$pid"; then result=0; else result=$?; fi
+  pid=
+  [ "$result" -eq 2 ] || { echo "FAIL: snapshot lock timeout exited $result"; exit 1; }
+  grep -q 'snapshot timed out after 5 seconds' "$tmp/lock-error" || { echo 'FAIL: snapshot timeout omitted its limit'; exit 1; }
+  [ -z "$(find "$tmp/snapshots" -type f -print)" ] || { echo 'FAIL: timed-out snapshot left temporary files'; exit 1; }
+  kill "$locker"; wait "$locker" || :; children=
+
+  printf '\n## cx → claude: review — 2026-01-01T00:10Z\nAsk: inspect\nBall: claude\n' >> "$f"
+  start claude
+  wake 'a released snapshot lock did not permit a normal wake' claude
+  echo 'ok: blocked snapshots cancel promptly, time out with the limit, clean up, and permit later checks'
+}
+
+baseline_input() {
+  fixture
+  for bad in "$(printf '1 2\nextra')" ' 1 2' '1  2' '1 2 '; do
+    CLODBALL_BASELINE=$bad
+    export CLODBALL_BASELINE
+    refused claude "$f" 1 "$cursor"
+  done
+  unset CLODBALL_BASELINE
+  echo 'ok: baseline input requires exactly one canonical checksum line'
+}
+
 case "${1:-all}" in
+  lock-wait) lock_wait ;;
+  parser-review) parser_review ;;
+  rewrite) rewrite ;;
+  malformed-entries) malformed_entries ;;
+  unread-bytes) unread_bytes ;;
+  missing-ball) missing_ball ;;
+  baseline-input) baseline_input ;;
   malformed-bytes) malformed_bytes ;;
   stall-routing) stall_routing ;;
   stall-bystander) stall_bystander ;;
@@ -521,7 +738,7 @@ case "${1:-all}" in
   output) output ;;
   wrapper) wrapper ;;
   all)
-    groups='baseline asks kickoff rearm headings defaults output wrapper stall stall-routing stall-bystander stall-excluded malformed-bytes'
+    groups='baseline asks kickoff rearm headings defaults output wrapper stall stall-routing stall-bystander stall-excluded malformed-bytes rewrite malformed-entries unread-bytes missing-ball baseline-input parser-review lock-wait'
     children=
     for group in $groups; do
       sh "$here/$(basename "$0")" "$group" > "$tmp/$group.log" 2>&1 &

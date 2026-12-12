@@ -66,6 +66,66 @@ printf 'Done: complete\n\n## Analysis\nA regular heading remains valid.\nAsk: re
 grep -q '^## Analysis$' "$handoff"
 echo 'PASS: rejects embedded entry headers and invalid text while accepting ordinary headings'
 
+cp "$handoff" "$tmp/field-before"
+for bad_kind in missing-ball missing-ask invalid-ball-at invalid-ball-list empty-ball nospace-ball multi-ball empty-ask bullet-ball star-ball bullet-ask; do
+  case "$bad_kind" in
+    missing-ball) printf 'Done: complete\nAsk: review\n' > "$tmp/rejected-body" ;;
+    missing-ask) printf 'Done: complete\nBall: claude\n' > "$tmp/rejected-body" ;;
+    invalid-ball-at) printf 'Done: complete\nAsk: review\nBall: @claude\n' > "$tmp/rejected-body" ;;
+    invalid-ball-list) printf 'Done: complete\nAsk: review\nBall: claude, cx\n' > "$tmp/rejected-body" ;;
+    empty-ball) printf 'Done: complete\nAsk: review\nBall:   \n' > "$tmp/rejected-body" ;;
+    nospace-ball) printf 'Done: complete\nAsk: review\nBall:claude\n' > "$tmp/rejected-body" ;;
+    multi-ball) printf 'Done: complete\nAsk: review\nBall: claude\nBall: cx\n' > "$tmp/rejected-body" ;;
+    empty-ask) printf 'Done: complete\nAsk:   \nBall: claude\n' > "$tmp/rejected-body" ;;
+    bullet-ball) printf -- '- Ball: claude\n- Re: 2026-01-01T00:00:00Z\nAsk: review\n' > "$tmp/rejected-body" ;;
+    star-ball) printf '* Ball: claude\nAsk: review\n' > "$tmp/rejected-body" ;;
+    bullet-ask) printf -- 'Done: complete\n- Ask: review\nBall: claude\n' > "$tmp/rejected-body" ;;
+  esac
+  if "$append" "$handoff" cx claude result "$tmp/rejected-body" 2> "$tmp/error"; then
+    echo "FAIL: accepted $bad_kind body"
+    exit 1
+  fi
+  grep -q 'Expected unbulleted fields at column 0:' "$tmp/error" || { echo "FAIL: missing template for $bad_kind"; exit 1; }
+  case "$bad_kind" in
+    bullet-ball|star-ball|bullet-ask)
+      grep -q 'leading bullet' "$tmp/error" || { echo "FAIL: missing bullet hint for $bad_kind"; exit 1; }
+      ;;
+  esac
+done
+for bad_kickoff in no-goal no-done-when no-owns bad-owns ball-user ball-none; do
+  case "$bad_kickoff" in
+    no-goal) printf 'Done-when: tests pass\nOwns: cx — code\nAsk: confirm\nBall: claude\n' > "$tmp/rejected-body" ;;
+    no-done-when) printf 'Goal: test\nOwns: cx — code\nAsk: confirm\nBall: claude\n' > "$tmp/rejected-body" ;;
+    no-owns) printf 'Goal: test\nDone-when: tests pass\nAsk: confirm\nBall: claude\n' > "$tmp/rejected-body" ;;
+    bad-owns) printf 'Goal: test\nDone-when: tests pass\nOwns: nobody — code\nAsk: confirm\nBall: claude\n' > "$tmp/rejected-body" ;;
+    ball-user) printf 'Goal: test\nDone-when: tests pass\nOwns: cx — code\nAsk: confirm\nBall: user\n' > "$tmp/rejected-body" ;;
+    ball-none) printf 'Goal: test\nDone-when: tests pass\nOwns: cx — code\nAsk: confirm\nBall: none\n' > "$tmp/rejected-body" ;;
+  esac
+  if "$append" "$handoff" cx claude kickoff "$tmp/rejected-body" 2> "$tmp/error"; then
+    echo "FAIL: accepted incomplete kickoff ($bad_kickoff)"
+    exit 1
+  fi
+  grep -q 'Expected unbulleted kickoff fields at column 0:' "$tmp/error" || { echo "FAIL: missing kickoff template for $bad_kickoff"; exit 1; }
+done
+cmp "$tmp/field-before" "$handoff"
+printf 'Done: check:\n\140\140\140sh\necho ok\nAsk: none\nBall: cx\n' > "$tmp/unclosed-inside"
+printf 'Done: check:\nAsk: none\nBall: cx\n\140\140\140sh\necho unclosed\n' > "$tmp/unclosed-after"
+for bad_fence in unclosed-inside unclosed-after; do
+  if "$append" "$handoff" cx claude result "$tmp/$bad_fence" 2> "$tmp/error"; then
+    echo "FAIL: accepted $bad_fence body"
+    exit 1
+  fi
+  grep -q 'unclosed code fence' "$tmp/error" || { echo "FAIL: missing unclosed fence diagnostic for $bad_fence"; exit 1; }
+done
+cmp "$tmp/field-before" "$handoff"
+printf 'Done: fenced example:\n\140\140\140text\nBall: cx\nAsk: none\n\140\140\140\nAsk: review\nBall: claude\n' > "$tmp/fenced-example-body"
+"$append" "$handoff" cx claude fenced-example "$tmp/fenced-example-body" > /dev/null
+printf 'Done: reproduced quoted examples:\n- Ball: claude\n- Ask: review\nAsk: Claude, check this.\nAsk: Agy, verify that.\nBall: claude \n' > "$tmp/multi-ask-body"
+"$append" "$handoff" cx claude multi-ask "$tmp/multi-ask-body" > /dev/null
+printf 'Goal: align checks\nDone-when: tests pass\nOwns: cx — scripts\nOwns: claude — review\nAsk: Claude, confirm.\nAsk: Agy, confirm.\nBall: claude\n' > "$tmp/kickoff-body"
+"$append" "$handoff" cx claude kickoff "$tmp/kickoff-body" > /dev/null
+echo 'PASS: validates unbulleted Ask/Ball and kickoff fields while accepting multiple Asks, fenced examples, and quoted examples'
+
 printf 'legacy entry without newline' > "$handoff"
 chmod 640 "$handoff"
 "$append" "$handoff" cx claude result < "$body" > "$tmp/stamp"
@@ -100,6 +160,19 @@ if [ "$(id -u)" -ne 0 ]; then
   chmod 640 "$handoff"
 fi
 echo 'PASS: input and permission failures leave the handoff intact'
+
+printf '## cx → claude: legacy — 2026-01-01T00:00:00Z\n\nDone: damaged \342\200\nAsk: none\nBall: claude\n' > "$tmp/damaged-handoff"
+cp "$tmp/damaged-handoff" "$tmp/damaged-before"
+"$append" "$tmp/damaged-handoff" agy claude recovery "$body" > "$tmp/stamp"
+perl -e '
+  my ($before_path, $after_path) = @ARGV;
+  sub read_file { open my $f, "<:raw", $_[0] or die $!; local $/; return <$f>; }
+  my $before = read_file($before_path);
+  my $after = read_file($after_path);
+  die "FAIL: altered legacy damaged bytes during append\n" unless substr($after, 0, length $before) eq $before;
+  die "FAIL: missing appended recovery entry\n" unless index($after, "## agy → claude: recovery — ") > 0;
+' "$tmp/damaged-before" "$tmp/damaged-handoff"
+echo 'PASS: appending a valid entry preserves legacy invalid UTF-8 bytes without rewriting history'
 
 ln -s "$handoff" "$tmp/symlink"
 "$append" "$tmp/symlink" cx claude symlink "$body" > /dev/null

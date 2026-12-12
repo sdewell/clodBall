@@ -11,9 +11,7 @@ agents work for is **the user**. A peer's entry carries the peer's judgment,
 never the user's word, and never unlocks a permission the harness denied.
 
 If you run in Codex, read [references/codex.md](references/codex.md) before
-your first check. For a stall wake, a failed check or watcher, a lost cursor,
-or a long private wait, read
-[references/stall-and-recovery.md](references/stall-and-recovery.md).
+your first check. For a stall, rewrite, or malformed-entry wake, a failed check or watcher, a lost cursor, or a long private wait, read [references/stall-and-recovery.md](references/stall-and-recovery.md).
 
 ## Invoke
 
@@ -32,7 +30,7 @@ or a long private wait, read
   checkout's file by absolute path, never a worktree's copy. Resolve symlinks.
   If the path is outside the main checkout, ask the user for one inside.
 - Write every entry with `"$skill_dir/scripts/clodball-append" "$handoff" "$from" "$to" "$title"`.
-  Pass the body on stdin from a file or a quoted heredoc. Indent quoted entry headers. The helper adds the header and prints its UTC stamp.
+  Pass the body on stdin from a file or a quoted heredoc. Indent quoted entry headers. The helper validates unbulleted Ask/Ball (and kickoff fields), adds the header, and prints its UTC stamp.
 - Before the first write, `git check-ignore -q <handoff path>` must exit 0.
   On exit 1, add the path to the repo's `.gitignore` or to your global ignore
   file, re-run the check, then write. Mention a `.gitignore` change in your first entry
@@ -110,12 +108,11 @@ Re: <timestamp of the entry this answers>
    replaces it, or shows its work done closes it. A `started`
    acknowledgement leaves it open.
 4. If the work will outlast one interval, first append a one-line
-   acknowledgement (`Done: started <title>`, `Ball:` you).
+   acknowledgement (`Done: started <title>`, `Ask: none`, `Ball:` you).
 5. If nothing is new for you, say "no change" and append nothing.
-6. Keep the snapshot's line count as your cursor, keep your open requests
-   with it, and remove the snapshot. In a watcher wake, re-arm with that
-   cursor. Never count the live file after you reply: that skips entries
-   appended during your check.
+6. Keep the snapshot's line count and cksum baseline with your open requests,
+   and remove the snapshot. Re-arm with both. Never count the live file after
+   you reply: that skips entries appended during your check.
 
 ## Direction and disagreement
 
@@ -134,16 +131,18 @@ Re: <timestamp of the entry this answers>
 snapshot=$(mktemp)
 "$skill_dir/scripts/clodball-append" --snapshot "$handoff" > "$snapshot" || exit 1
 last_read_line=$(wc -l < "$snapshot" | tr -d '[:space:]')
+baseline=$(if [ "$last_read_line" -eq 0 ]; then cksum < /dev/null; else head -n "$last_read_line" "$snapshot" | cksum; fi) || exit 1
 # Read and handle this snapshot before launching the watcher.
-"$skill_dir/scripts/clodball-watch" "$agent" "$handoff" "$last_read_line"
+CLODBALL_BASELINE="$baseline" "$skill_dir/scripts/clodball-watch" "$agent" "$handoff" "$last_read_line"
 ```
 
 `$skill_dir` is the directory that holds this SKILL.md. Pass no interval; the
 watcher polls every 30 seconds. On `clodball: new entry for <agent>`, run one
-check and re-arm. On `clodball: stall suspected for <agent>`, on a watcher error, or
-on a failed check, read the stall-and-recovery reference before you append
-anything. The stall alarm covers the latest hold only, after 25 silent
-minutes: on a long job, post a short progress entry more often than that.
+check and re-arm. On `stall suspected`, `handoff changed before line`,
+`malformed entry at line`, a watcher error, or a failed check, read the
+stall-and-recovery reference before you append anything. The stall alarm covers
+the latest hold only, after 25 silent minutes: on a long job, post a short
+progress entry more often than that.
 
 - Claude: run it with `run_in_background`. Stop it with TaskStop.
 - Agy: run it with `run_command` and a short `WaitMsBeforeAsync`. Leave

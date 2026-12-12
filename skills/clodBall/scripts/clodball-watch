@@ -19,11 +19,23 @@ set -u
 LC_ALL=C
 export LC_ALL
 sleep_pid=
+snapshot_pid=
+snapshot=
+prefix=
+cleanup() {
+  [ -z "$snapshot" ] || rm -f "$snapshot"
+  [ -z "$prefix" ] || rm -f "$prefix"
+}
+trap cleanup EXIT
 cancel_watch() {
   trap '' HUP INT TERM
   if [ -n "$sleep_pid" ]; then
     kill "$sleep_pid" 2>/dev/null || :
     wait "$sleep_pid" 2>/dev/null || :
+  fi
+  if [ -n "$snapshot_pid" ]; then
+    kill "$snapshot_pid" 2>/dev/null || :
+    wait "$snapshot_pid" 2>/dev/null || :
   fi
   exit "$1"
 }
@@ -68,6 +80,18 @@ if [ ! -f "$file" ]; then
   exit 2
 fi
 
+snapshot=$(mktemp) || exit 2
+prefix=$(mktemp) || exit 2
+helper=$(dirname "$0")/clodball-append
+baseline=${CLODBALL_BASELINE:-}
+if [ -n "$baseline" ] && ! printf '%s\n' "$baseline" | awk '
+  NR != 1 || $0 !~ /^[0-9]+ [0-9]+$/ { bad = 1 }
+  END { exit bad || NR != 1 }
+'; then
+  echo 'clodball-watch: CLODBALL_BASELINE must contain a cksum CRC and byte count' >&2
+  exit 2
+fi
+
 pending() {
   # Read older headers too: the cursor can fall between an entry header and Ask.
   awk -v agent="$agent" -v cursor="$cursor" '
@@ -106,7 +130,70 @@ pending() {
       if (NR < cursor) exit 2
       exit found ? 0 : 1
     }
-  ' "$file"
+  ' "$snapshot"
+}
+
+# Detect broken protocol structure without treating ordinary body Markdown as
+# routing. Decode only unread lines strictly; older damaged history is allowed.
+malformed() {
+  perl -MEncode=decode,FB_CROAK,FB_DEFAULT -e '
+    use strict;
+    use warnings;
+    use utf8;
+    my ($cursor, $path) = @ARGV;
+    open my $input, "<:raw", $path or die "cannot read snapshot: $!\n";
+    my ($line, $entry, $fence, $fence_length, $candidate) = (0, 0, "", 0, 0);
+    my ($header, $has_ball, $has_action, $bulleted_ball) = (0, 0, 0, 0);
+    while (my $bytes = <$input>) {
+      ++$line;
+      my $text = eval { decode("UTF-8", $bytes, FB_CROAK) };
+      if ($@) {
+        if ($line > $cursor) { print "$line\n"; exit 0; }
+        $text = decode("UTF-8", $bytes, FB_DEFAULT);
+      }
+      if ($text =~ /^ {0,3}(`{3,}|~{3,})/) {
+        my $marker = $1;
+        if (!$fence) {
+          $fence = substr($marker, 0, 1);
+          $fence_length = length $marker;
+        } elsif (substr($marker, 0, 1) eq $fence && length($marker) >= $fence_length
+                 && $text =~ /^ {0,3}[`~]+\s*$/) {
+          $fence = "";
+        }
+        next;
+      }
+      if ($fence
+          && $text =~ /^## (?:claude|cx|agy) → (?:claude|cx|agy): /) {
+        $fence = "";
+      }
+      next if $fence || $text =~ /^(?: {4}|\t| {0,3}>)/;
+      if ($text =~ /^## (?:claude|cx|agy) → (?:claude|cx|agy): /) {
+        if ($header > $cursor && !$has_ball && (!$has_action || $bulleted_ball)) { print "$header\n"; exit 0; }
+        $entry = 1;
+        $candidate = 0;
+        ($header, $has_ball, $has_action, $bulleted_ball) = ($line, 0, 0, 0);
+        next;
+      }
+      $has_ball = 1 if $text =~ /^Ball: (?:claude|cx|agy|user|none)[ \t]*(?:\n)?\z/;
+      $has_action = 1 if $text =~ /^Ask: (?!none(?:[^[:alnum:]]|$))\S/i;
+      $bulleted_ball = 1 if $text =~ /^ {0,3}[-*+]\s+Ball:/;
+      next if $line <= $cursor || $text =~ /^\s*$/ || $text =~ /^ {0,3}(?:---+|\*\*\*+|___+)\s*$/;
+      my $address = qr/(?:claude|cx|agy)\s*(?:→|->|\x{e2}\x{2020}\x{2019})\s*(?:claude|cx|agy)/;
+      if ($text =~ /^#{1,6} / && $text =~ /$address/ && $text =~ /\d{4}-\d\d-\d\dT/) {
+        if (!$entry) { print "$line\n"; exit 0; }
+        $candidate = $line;
+        next;
+      }
+      if (($candidate && $text =~ /^ {0,3}[-*+]\s+(?:Ball|Ask):/)
+          || ($text =~ /^Ball:/ && $text !~ /^Ball: (?:claude|cx|agy|user|none)[ \t]*(?:\n)?\z/)
+          || (!$entry && !$candidate && $text !~ /^# Handoff/)) {
+        my $bad_line = $candidate || $line;
+        print "$bad_line\n";
+        exit 0;
+      }
+    }
+    print "$header\n" if $header > $cursor && !$has_ball && (!$has_action || $bulleted_ball);
+  ' "$cursor" "$snapshot"
 }
 
 # The last Ball: under a valid entry header, anywhere in the file, names the
@@ -160,10 +247,52 @@ stalled() {
       listed = !has_owns || index(owns, " " agent " ") > 0
       exit (is_peer && listed && (passer == "" || passer == agent)) ? 0 : 1
     }
-  ' "$file"
+  ' "$snapshot"
 }
 
 while :; do
+  # Keep the wait interruptible and bound a lock held by a stuck writer.
+  # The alarm survives exec, so the one owned child is the actual helper.
+  perl -e 'alarm 5; exec @ARGV or die "cannot run snapshot helper: $!\n"' \
+    "$helper" --snapshot "$file" > "$snapshot" &
+  snapshot_pid=$!
+  if wait "$snapshot_pid"; then
+    snapshot_status=0
+  else
+    snapshot_status=$?
+  fi
+  snapshot_pid=
+  if [ "$snapshot_status" -eq 142 ]; then
+    echo "clodball-watch: snapshot timed out after 5 seconds for $file; stopping watcher" >&2
+    exit 2
+  fi
+  if [ "$snapshot_status" -ne 0 ]; then
+    echo "clodball-watch: cannot snapshot $file at last-read-line $cursor" >&2
+    exit 2
+  fi
+  if [ "$cursor" -eq 0 ]; then
+    : > "$prefix"
+  elif ! head -n "$cursor" "$snapshot" > "$prefix"; then
+    echo "clodball-watch: cannot read handled prefix of $file" >&2
+    exit 2
+  fi
+  current=$(cksum < "$prefix") || exit 2
+  lines=$(wc -l < "$snapshot") || exit 2
+  if [ "$lines" -lt "$cursor" ] || { [ -n "$baseline" ] && [ "$current" != "$baseline" ]; }; then
+    kind="handoff changed before line $cursor"
+    suffix=
+    break
+  fi
+  baseline=$current
+  if ! malformed_line=$(malformed); then
+    echo "clodball-watch: cannot scan $file for malformed entries" >&2
+    exit 2
+  fi
+  if [ -n "$malformed_line" ]; then
+    kind="malformed entry at line $malformed_line"
+    suffix=
+    break
+  fi
   if pending; then
     kind='new entry'
     suffix=

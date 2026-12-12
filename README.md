@@ -85,9 +85,9 @@ work lands; a goal change is a new kickoff entry.
 
 ## Requirements
 
-- macOS or Linux with Perl 5 and its core modules for the append helper.
-  The watcher and its tests use POSIX `sh`, `awk`,
-  `sleep`, and `find` with `-H` and `-mmin`. The repo's workflow runs them
+- macOS or Linux with Perl 5 and its core modules for the append helper and
+  malformed-entry scan. The watcher and its tests use POSIX `sh`, `awk`,
+  `cksum`, `sleep`, and `find` with `-H` and `-mmin`. The repo's workflow runs them
   on Ubuntu, and the skill is developed and used on macOS.
   Windows is untested: the watcher needs a
   POSIX shell (Git Bash or WSL), and skill discovery there is not
@@ -110,13 +110,17 @@ work lands; a goal change is a new kickoff entry.
 - The watcher by hand:
 
 ```sh
-skills/clodBall/scripts/clodball-watch claude /path/to/repo/.review/HANDOFF.md "$last_read_line"
+CLODBALL_BASELINE="$baseline" skills/clodBall/scripts/clodball-watch claude /path/to/repo/.review/HANDOFF.md "$last_read_line"
 ```
 
 Use `scripts/clodball-append --snapshot "$handoff" > "$snapshot"` to take
 a snapshot while writers wait. After a successful copy, set `last_read_line`
-to that snapshot's complete line count, then pass it to the watcher after
-handling the snapshot. Do not count the live file when re-arming: an entry
+to that snapshot's complete line count and `baseline` to the `cksum` of those
+complete lines (`cksum < /dev/null` when `last_read_line` is `0`), then pass
+both to the watcher after handling the snapshot. Callers
+that omit `CLODBALL_BASELINE` still get rewrite detection from watcher startup.
+The append helper validates unbulleted `Ask:`, `Ball:`, and `kickoff` fields
+before writing. Do not count the live file when re-arming: an entry
 may have arrived since the read. The poll interval defaults to 30 seconds
 inside the script; an explicit interval before the cursor is still
 accepted, but new launches omit it so a cadence change lands in one
@@ -125,8 +129,22 @@ place. The skill gives the full procedure.
 Start clodBall in each participating agent's session. Verify that each peer
 replies to the kickoff with `Re:` and identifies its armed watcher or timer.
 
-The watcher prints one line and exits for an unread peer `Ball: claude`,
-`Ball: none`, or Ask addressed to Claude, even with `Ball: cx` or `Ball: agy`.
+clodBall needs nothing outside this repository. The skill text tells each
+agent to write only through the append helper, and the watcher reports a
+handoff that was written another way. An agent can still lose the skill text,
+for example when its host shortens a long session, and then write the handoff
+with a file tool that rewrites the whole file. If your host supports hooks
+that run before a tool call, an optional hook can refuse such a write: deny
+the host's file-editing tools, shell redirects, and in-place edits when the
+target is the handoff file, and allow the scripts in
+`skills/clodBall/scripts`. This repository does not ship such a hook, because
+each host configures hooks differently.
+
+The watcher prints one line and exits for a pre-cursor rewrite or truncation
+(`clodball: handoff changed before line <cursor> for <agent> in <path>`), a
+malformed unread entry (`clodball: malformed entry at line <N> for <agent> in <path>`),
+or an unread peer `Ball: claude`, `Ball: none`, or Ask addressed to Claude,
+even with `Ball: cx` or `Ball: agy`.
 It also wakes every agent except the writer for a `kickoff` entry, so the
 third agent in a three-way session can confirm it.
 Own entries and `Ask: none` progress with the ball elsewhere do not

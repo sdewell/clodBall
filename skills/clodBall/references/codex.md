@@ -4,18 +4,21 @@ On start, resolve the current thread UUID and the shared handoff path. Run one c
 
 ## Arm or re-arm
 
-Use the launcher from the directory containing SKILL.md. Keep `codex` on PATH. Pass the complete line count of the snapshot you handled.
+Use the launcher from the directory containing SKILL.md. Keep `codex` on PATH. Save the cursor and checksum of the `last_read_line` complete lines from the same locked snapshot before removing the snapshot.
 
 ```sh
-"$skill_dir/scripts/clodball-codex" "$thread_uuid" "$handoff" "$last_read_line" "$state_dir"
+baseline=$(if [ "$last_read_line" -eq 0 ]; then cksum < /dev/null; else head -n "$last_read_line" "$snapshot" | cksum; fi) || exit 1
+CLODBALL_BASELINE="$baseline" "$skill_dir/scripts/clodball-codex" "$thread_uuid" "$handoff" "$last_read_line" "$state_dir"
 ```
 
-Run this command in the owned window. Use absolute paths for the handoff and state directory. The launcher polls every 30 seconds by default and queues one check on a wake. An idle thread can handle that check immediately. A busy thread handles it after yielding.
+A zero cursor uses the checksum of empty input, and an unterminated trailing line is excluded from the prefix checksum. Pass the saved value into the owned tmux window on each launch. Older callers that omit `CLODBALL_BASELINE` get rewrite detection from watcher startup.
+
+Use absolute paths for the handoff and state directory. The launcher polls every 30 seconds by default and queues one check on a wake. An idle thread can handle that check immediately. A busy thread handles it after yielding.
 
 ## Handle the callback
 
 1. Before reading the snapshot, run the callback's exact `ack started` command.
-2. Handle the snapshot and save its cursor. On success, run the callback's exact `ack handled` command. Both receipts belong to the run directory in that callback.
+2. For `handoff changed before line`, read from the current kickoff and reconcile open requests with their replies, even if the line count grew. For `malformed entry at line`, inspect the reported line and read through the rest of the snapshot for valid requests. Handle the snapshot and save its cursor and checksum together. On success, run the callback's exact `ack handled` command. Both receipts belong to the run directory in that callback.
 3. If the collaboration stays open, re-arm from the saved cursor. Use `tmux respawn-window -k` on the owned window to replace any previous monitor. If the window exited, recreate it. Only the thread that finished the check re-arms.
 4. On failure, retain the previous cursor, leave `handled` absent, and report the failure.
 

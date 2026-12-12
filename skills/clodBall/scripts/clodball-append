@@ -12,6 +12,23 @@ sub fail {
     die "clodball-append: $_[0]\n";
 }
 
+sub fail_format {
+    my ($reason, $is_kickoff) = @_;
+    my $template = $is_kickoff
+        ? "Expected unbulleted kickoff fields at column 0:\n"
+          . "  Goal: <one sentence, and the plan section>\n"
+          . "  Done-when: <verification check>\n"
+          . "  Owns: <claude|cx|agy> - <scope>\n"
+          . "  Ask: <first concrete handoff>\n"
+          . "  Ball: claude | cx | agy\n"
+        : "Expected unbulleted fields at column 0:\n"
+          . "  Done: <outcome and evidence>\n"
+          . "  Ask: <request or none>\n"
+          . "  Ball: claude | cx | agy | user | none\n"
+          . "  Re: <timestamp> (optional)\n";
+    die "clodball-append: $reason; handoff was not changed\n$template";
+}
+
 sub as_bytes {
     my ($text) = @_;
     return utf8::is_utf8($text) ? encode('UTF-8', $text, FB_CROAK) : $text;
@@ -93,6 +110,63 @@ $body_text =~ /\S/ or fail('body must contain non-whitespace text');
 index($body, "\0") < 0 or fail('body must contain no NUL bytes');
 $body_text !~ /^## (?:claude|cx|agy) \x{2192} /m
     or fail('body contains a protocol entry header; append each entry separately');
+my $is_kickoff = ($title_text eq 'kickoff');
+my ($ball_count, $ask_count, $goal_count, $done_when_count, $owns_count) = (0, 0, 0, 0, 0);
+my ($has_bullet_ball, $has_bullet_ask) = (0, 0);
+my ($fence, $fence_length) = ('', 0);
+for my $line (split /\n/, $body_text) {
+    if ($line =~ /\A {0,3}(`{3,}|~{3,})/) {
+        my $marker = $1;
+        if (!$fence) {
+            $fence = substr($marker, 0, 1);
+            $fence_length = length $marker;
+        } elsif (substr($marker, 0, 1) eq $fence && length($marker) >= $fence_length
+                 && $line =~ /\A {0,3}[`~]+[ \t]*\z/) {
+            $fence = '';
+        }
+        next;
+    }
+    next if $fence;
+    $has_bullet_ball = 1 if $line =~ /\A[ \t]*[-*][ \t]+Ball:/;
+    $has_bullet_ask = 1 if $line =~ /\A[ \t]*[-*][ \t]+Ask:/;
+    if ($line =~ /\ABall:/) {
+        my $valid_ball = $is_kickoff
+            ? ($line =~ /\ABall: (?:claude|cx|agy)[ \t]*\z/)
+            : ($line =~ /\ABall: (?:claude|cx|agy|user|none)[ \t]*\z/);
+        my $ball_msg = $is_kickoff
+            ? 'invalid kickoff Ball: field; expected claude, cx, or agy'
+            : 'invalid Ball: field; expected claude, cx, agy, user, or none';
+        $valid_ball or fail_format($ball_msg, $is_kickoff);
+        $ball_count++;
+    } elsif ($line =~ /\AAsk:/) {
+        $line =~ /\AAsk: [^\r]*\S[^\r]*\z/
+            or fail_format('invalid Ask: field; expected Ask: <request or none>', $is_kickoff);
+        $ask_count++;
+    } elsif ($is_kickoff) {
+        $goal_count++ if $line =~ /\AGoal: [^\r]*\S[^\r]*\z/;
+        $done_when_count++ if $line =~ /\ADone-when: [^\r]*\S[^\r]*\z/;
+        $owns_count++ if $line =~ /\AOwns: (?:claude|cx|agy)(?:[^A-Za-z0-9\r]|\z)[^\r]*\z/;
+    }
+}
+$fence eq ''
+    or fail_format('body contains an unclosed code fence', $is_kickoff);
+if ($ball_count == 0) {
+    my $hint = $has_bullet_ball
+        ? 'missing unbulleted Ball: field (remove any leading bullet)'
+        : 'missing unbulleted Ball: field';
+    fail_format($hint, $is_kickoff);
+}
+$ball_count == 1
+    or fail_format('body must contain exactly one Ball: field', $is_kickoff);
+if ($ask_count == 0) {
+    my $hint = $has_bullet_ask
+        ? 'missing unbulleted Ask: field (remove any leading bullet)'
+        : 'missing unbulleted Ask: field';
+    fail_format($hint, $is_kickoff);
+}
+if ($is_kickoff && (!$goal_count || !$done_when_count || !$owns_count)) {
+    fail_format('kickoff body must include unbulleted Goal:, Done-when:, and Owns: fields', 1);
+}
 $body .= "\n" unless $body =~ /\n\z/;
 
 # Append mode preserves writes through descriptors that older callers opened.
