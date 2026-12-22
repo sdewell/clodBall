@@ -1,7 +1,12 @@
 #!/bin/sh
-# Queue one check after the packaged watcher wakes; the completed check re-arms.
-# Usage: clodball-codex <thread-uuid> <absolute-handoff> <saved-cursor> <absolute-state-dir>
-#        clodball-codex ack <started|handled> <absolute-run-dir>
+# Queue checks after the packaged watcher wakes; optional persistent ownership.
+# Usage: clodball-codex [--persistent] <thread-uuid> <absolute-handoff> <saved-cursor> <absolute-state-dir>
+#        clodball-codex ack started <absolute-run-dir>
+#        clodball-codex ack handled <absolute-run-dir> [<cursor> '<CRC> <bytes>']
+#        clodball-codex ack <failed|closed> <absolute-run-dir>
+# Persistent checks publish one immutable completion, then the owner resumes.
+# checkpoint.txt contains the last handled cursor and checksum, one per line.
+# With no completion, the owner waits without resending the queued check.
 # The caller owns the state directory and prevents overlapping launches.
 # CLODBALL_ACK_TIMEOUT sets the start acknowledgement timeout in seconds (default 300).
 # CLODBALL_BASELINE is inherited by the watcher from the handled snapshot.
@@ -26,10 +31,10 @@ shell_quote() {
 }
 
 if [ "${1:-}" = ack ]; then
-  [ "$#" -eq 3 ] || die 'supply ack, started or handled, and an absolute run directory'
+  [ "$#" -ge 3 ] || die 'supply ack, an outcome and an absolute run directory'
   acknowledgement=$2
   run_dir=$3
-  case "$acknowledgement" in started|handled) ;; *) die 'acknowledgement must be started or handled' ;; esac
+  case "$acknowledgement" in started|handled|failed|closed) ;; *) die 'acknowledgement must be started, handled, failed or closed' ;; esac
   case "$run_dir" in /*) ;; *) die 'run directory must be absolute' ;; esac
   [ -r "$run_dir/run-path.txt" ] || die 'unknown launch run'
   IFS= read -r recorded_run < "$run_dir/run-path.txt" || die 'unreadable launch identity'
@@ -37,6 +42,34 @@ if [ "${1:-}" = ack ]; then
   [ -s "$run_dir/queue-requested-at.txt" ] || die 'launch has not attempted to queue a check'
   if [ "$acknowledgement" = handled ]; then
     [ -s "$run_dir/started-at.txt" ] || die 'record started before handled'
+  fi
+  if [ -f "$run_dir/persistent.txt" ] && [ "$acknowledgement" != started ]; then
+    [ -s "$run_dir/started-at.txt" ] || die 'record started before completion'
+    case "$acknowledgement" in
+      handled)
+        [ "$#" -eq 5 ] || die 'persistent handled requires cursor and checksum'
+        case "$4" in ''|*[!0-9]*) die 'cursor must be a nonnegative integer' ;; esac
+        [ "$(printf '%s\n' "$5" | wc -l | tr -d '[:space:]')" -eq 1 ] || die 'checksum must be one line'
+        printf '%s\n' "$5" | LC_ALL=C grep -Eq '^[0-9]+ [0-9]+$' || die 'checksum must contain CRC and byte count'
+        completion=$(printf 'handled\n%s\n%s' "$4" "$5")
+        ;;
+      failed|closed)
+        [ "$#" -eq 3 ] || die 'unexpected completion arguments'
+        completion=$acknowledgement
+        ;;
+    esac
+    stamp=$(mktemp "$run_dir/completion.XXXXXXXX")
+    printf '%s\n' "$completion" > "$stamp"
+    if ! ln "$stamp" "$run_dir/completion.txt" 2>/dev/null; then
+      if ! cmp -s "$stamp" "$run_dir/completion.txt"; then
+        rm -f "$stamp"
+        die 'completion already recorded with different progress'
+      fi
+    fi
+    rm -f "$stamp"
+  else
+    [ "$#" -eq 3 ] || die 'unexpected acknowledgement arguments'
+    case "$acknowledgement" in failed|closed) die 'completion requires a persistent run' ;; esac
   fi
   target="$run_dir/$acknowledgement-at.txt"
   if [ ! -s "$target" ]; then
@@ -50,7 +83,125 @@ if [ "${1:-}" = ack ]; then
       rm -f "$stamp"
     fi
   fi
+  if [ -s "$run_dir/persistent.txt" ] && [ "$acknowledgement" != closed ]; then
+    IFS= read -r owner < "$run_dir/persistent.txt"
+    # A sandbox may forbid signalling a live process. Only ESRCH proves absence.
+    if ! perl -MErrno=ESRCH -e 'exit 1 if !kill(0, $ARGV[0]) && $! == ESRCH' "$owner"; then
+      die "receipt saved in $run_dir but launcher is not running; check for a stop or replacement before resuming"
+    fi
+  fi
   exit 0
+fi
+
+if [ "${1:-}" = --persistent ]; then
+  shift
+  [ "$#" -eq 4 ] || die 'supply thread, handoff, cursor, and state directory'
+  persistent_thread=$1
+  persistent_handoff=$2
+  persistent_cursor=$3
+  persistent_state=$4
+  case "$persistent_state" in /*) ;; *) die 'state directory must be absolute' ;; esac
+  persistent_baseline=${CLODBALL_BASELINE:-}
+  scripts=$(cd -- "$(dirname -- "$0")" && pwd -P)
+  child_pid=
+  pause_pid=
+  persistent_run=
+  repeats=0
+  save_checkpoint() {
+    checkpoint=$(mktemp "$persistent_state/checkpoint.XXXXXXXX")
+    printf '%s\n' "$persistent_cursor" "$persistent_baseline" > "$checkpoint"
+    mv "$checkpoint" "$persistent_state/checkpoint.txt"
+  }
+  if [ -n "$persistent_baseline" ]; then
+    is_uuid "$persistent_thread" || die 'thread must be a UUID'
+    case "$persistent_handoff" in /*) ;; *) die 'handoff path must be absolute' ;; esac
+    case "$persistent_cursor" in ''|*[!0-9]*) die 'invalid saved cursor' ;; esac
+    printf '%s\n' "$persistent_baseline" | awk 'NR != 1 || !/^[0-9]+ [0-9]+$/ { exit 1 }' || die 'invalid baseline'
+    mkdir -p "$persistent_state"
+    save_checkpoint
+  fi
+  # shellcheck disable=SC2329
+  stop_persistent() {
+    trap '' HUP INT TERM
+    for owned_pid in $child_pid $pause_pid; do
+      kill "$owned_pid" 2>/dev/null || :
+      wait "$owned_pid" 2>/dev/null || :
+    done
+    if [ -n "${persistent_run:-}" ] && [ -z "$child_pid" ] &&
+       [ "$(cat "$persistent_run/phase.txt")" != queue-outcome-uncertain ]; then
+      printf '%s\n' stopped > "$persistent_run/phase.txt"
+    fi
+    exit "$1"
+  }
+  trap 'stop_persistent 129' HUP
+  trap 'stop_persistent 130' INT
+  trap 'stop_persistent 143' TERM
+  persistent_pause() {
+    sleep "$1" &
+    pause_pid=$!
+    if wait "$pause_pid"; then pause_pid=; else die 'persistent wait failed'; fi
+  }
+  while :; do
+    previous_run=
+    if [ -r "$persistent_state/current-run.txt" ]; then
+      IFS= read -r previous_run < "$persistent_state/current-run.txt" || die 'unreadable previous run'
+    fi
+    echo 'clodball-codex: watching for the next check' >&2
+    CLODBALL_PERSISTENT_RUN=1 CLODBALL_REPEATS="$repeats" CLODBALL_BASELINE="$persistent_baseline" \
+      "$scripts/clodball-codex" "$persistent_thread" "$persistent_handoff" "$persistent_cursor" "$persistent_state" &
+    child_pid=$!
+    if wait "$child_pid"; then child_status=0; else child_status=$?; fi
+    child_pid=
+    IFS= read -r persistent_run < "$persistent_state/current-run.txt" || die 'missing persistent run'
+    [ "$persistent_run" != "$previous_run" ] || die 'launch did not create a new run'
+    # An unrecognized receipt can still have a live callback. Never resend.
+    if [ -s "$persistent_run/queued-at.txt" ]; then
+      printf '%s\n' waiting-for-completion > "$persistent_run/phase.txt"
+    elif [ "$(cat "$persistent_run/phase.txt")" != queue-outcome-uncertain ]; then
+      exit "$child_status"
+    fi
+    echo 'clodball-codex: waiting for check completion' >&2
+    waited=0
+    while [ ! -s "$persistent_run/completion.txt" ]; do
+      persistent_pause 1
+      waited=$((waited + 1))
+      if [ "$waited" -eq 300 ]; then
+        echo 'no completion after 300 seconds of waiting; still waiting without resending' >> "$persistent_run/alert.txt"
+        echo "clodball-codex: missing completion; see $persistent_run/alert.txt" >&2
+      fi
+    done
+    IFS= read -r completion < "$persistent_run/completion.txt" || die 'missing completion'
+    # A failed timestamp write can be retried with the same decision.
+    while [ ! -s "$persistent_run/$completion-at.txt" ]; do persistent_pause 1; done
+    case "$completion" in
+      closed)
+        printf '%s\n' closed > "$persistent_run/phase.txt"
+        echo 'clodball-codex: collaboration closed' >&2
+        exit 0
+        ;;
+      handled)
+        previous_position="$persistent_cursor $persistent_baseline"
+        persistent_cursor=$(sed -n '2p' "$persistent_run/completion.txt")
+        persistent_baseline=$(sed -n '3p' "$persistent_run/completion.txt")
+        save_checkpoint
+        if [ "$previous_position" != "$persistent_cursor $persistent_baseline" ]; then
+          repeats=0
+          continue
+        fi
+        ;;
+      failed) : ;;
+      *) die 'invalid completion' ;;
+    esac
+    repeats=$((repeats + 1))
+    if [ "$repeats" -ge 3 ]; then
+      printf '%s\n' retry-limit > "$persistent_run/phase.txt"
+      echo "no progress after $repeats checks at cursor $persistent_cursor; inspect the handoff before restarting" >> "$persistent_run/alert.txt"
+      die "no progress after $repeats checks; see $persistent_run/alert.txt"
+    fi
+    printf '%s\n' retry-wait > "$persistent_run/phase.txt"
+    echo "clodball-codex: $completion without progress; retaining cursor and waiting 30 seconds" >&2
+    persistent_pause 30
+  done
 fi
 
 [ "$#" -eq 4 ] || die 'supply thread UUID, absolute handoff path, saved cursor, and absolute state directory'
@@ -59,12 +210,18 @@ handoff=$2
 cursor=$3
 state_dir=$4
 launch_dir=$state_dir
+persistent=${CLODBALL_PERSISTENT_RUN:-0}
+prior_repeats=${CLODBALL_REPEATS:-0}
+unset CLODBALL_PERSISTENT_RUN CLODBALL_REPEATS
 case "$state_dir" in /*) ;; *) die 'state directory must be absolute' ;; esac
 mkdir -p "$state_dir/runs"
 run_dir=$(mktemp -d "$state_dir/runs/run.XXXXXXXX")
 date -u +%Y-%m-%dT%H:%M:%SZ > "$run_dir/created-at.txt"
 printf '%s\n' "$run_dir" > "$run_dir/run-path.txt"
-printf '%s\n' "$run_dir" > "$state_dir/current-run.txt"
+if [ "$persistent" = 1 ]; then printf '%s\n' "$PPID" > "$run_dir/persistent.txt"; fi
+current=$(mktemp "$state_dir/current.XXXXXXXX")
+printf '%s\n' "$run_dir" > "$current"
+mv "$current" "$state_dir/current-run.txt"
 # These paths remain the latest-launch view; the run itself is never reused.
 for file in phase.txt wake.out wake.err queue.out queue.err expected-wake.txt expected-queue.txt; do
   rm -f "$state_dir/$file"
@@ -97,7 +254,11 @@ record_healthy_poll() {
 # shellcheck disable=SC2329
 cancel_launcher() {
   trap '' HUP INT TERM
-  printf '%s\n' stopped > "$state_dir/phase.txt"
+  if [ -s "$state_dir/queue-requested-at.txt" ] && [ ! -s "$state_dir/queued-at.txt" ]; then
+    printf '%s\n' queue-outcome-uncertain > "$state_dir/phase.txt"
+  else
+    printf '%s\n' stopped > "$state_dir/phase.txt"
+  fi
   for owned_pid in $watcher_pid $monitor_pid; do
     kill "$owned_pid" 2>/dev/null || :
     wait "$owned_pid" 2>/dev/null || :
@@ -219,10 +380,36 @@ If reading or handling the snapshot fails, retain the saved cursor $cursor and l
 After successfully handling the snapshot, save its complete line count as the cursor, then run: $quoted_launcher ack handled $quoted_run
 Re-arm only after the fault is resolved and the collaboration remains active, using the successfully handled snapshot cursor. If the fault persists, report it and use the documented fallback. A user stop or confirmed closure ends recovery."
 fi
+if [ "$persistent" = 1 ]; then
+  message="\$clodBall check: $check_kind in $handoff
+Before reading the snapshot, run: $quoted_launcher ack started $quoted_run
+The saved cursor is $cursor. Handle a locked snapshot. Count complete lines with wc -l. Use cksum < /dev/null for zero lines, otherwise head -n CURSOR SNAPSHOT | cksum. Exclude any unterminated tail.
+Then run: $quoted_launcher ack handled $quoted_run CURSOR 'CRC BYTES'
+Replace CURSOR and CRC BYTES with that snapshot's values. Do not restart the launcher; it resumes automatically.
+If the check fails, run: $quoted_launcher ack failed $quoted_run
+On user stop or confirmed closure, run: $quoted_launcher ack closed $quoted_run
+If the launcher is not running, report the interruption and follow the resume procedure. Never override a stop."
+  if [ "$prior_repeats" = 2 ]; then
+    message="$message
+Two checks made no progress. If this check fails or returns the same position again, report the retry limit to the user. The launcher will stop to prevent duplicate checks."
+  fi
+  case "$check_kind" in
+    'handoff changed before line '*) message="$message
+The handled prefix changed. Reconcile requests from the current kickoff, including earlier entries." ;;
+    'malformed entry at line '*) message="$message
+Inspect the malformed text at line $malformed_line, preserve its bytes, and reconcile readable requests." ;;
+  esac
+  if [ "$recovery_status" -ne 0 ]; then
+    message="$message
+Before handling recovery, verify $launch_dir/recovery-run.txt still names $run_dir. If superseded, ignore this stale callback without publishing progress or stopping any launcher. Report the watcher failure and inspect $run_dir/wake.out and $run_dir/wake.err. Correct the fault before acknowledging handled. If the fault persists, report it and acknowledge failed; an unchanged fault suppresses another recovery and stops the launcher. Reconcile from the current kickoff if the snapshot is shorter than cursor $cursor."
+  fi
+fi
 if [ "$recovery_status" -ne 0 ]; then
   printf '%s\n' "$run_dir" > "$launch_dir/recovery-run.txt"
 fi
-if codex queue --thread "$thread" --message "$message" > "$state_dir/queue.out" 2> "$state_dir/queue.err"; then
+codex queue --thread "$thread" --message "$message" > "$state_dir/queue.out" 2> "$state_dir/queue.err" &
+monitor_pid=$!
+if wait "$monitor_pid"; then
   :
 else
   result=$?
@@ -239,6 +426,7 @@ else
   fi
   exit "$result"
 fi
+monitor_pid=
 queue_valid=0
 if IFS= read -r receipt < "$state_dir/queue.out"; then
   message_id=${receipt#'Queued message '}
@@ -268,7 +456,11 @@ while [ ! -s "$state_dir/started-at.txt" ]; do
     printf 'clodball-codex: %s; see %s\n' "$(cat "$state_dir/alert.txt")" "$state_dir" >&2
     break
   fi
-  [ "$remaining" -le 30 ] || remaining=30
+  if [ "$persistent" = 1 ]; then
+    [ "$remaining" -le 1 ] || remaining=1
+  else
+    [ "$remaining" -le 30 ] || remaining=30
+  fi
   sleep "$remaining" &
   monitor_pid=$!
   if wait "$monitor_pid"; then

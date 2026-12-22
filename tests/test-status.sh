@@ -127,7 +127,63 @@ live_launcher() {
   has '  live launcher: yes pid 301'
   lacks 'note:'
   [ "$(grep -c '^Launcher state ' "$case_dir/out")" -eq 1 ] || fail 'state directory listed twice'
-  echo 'ok: a live launcher is found and its state directory is listed once'
+  sed "s|clodball-codex |clodball-codex --persistent |" "$case_dir/ps.out" > "$case_dir/persistent"
+  mv "$case_dir/persistent" "$case_dir/ps.out"
+  run_status "$handoff"
+  has "Launcher state $state_dir:"
+  has "  live launcher: yes pid 301"
+  lacks "note:"
+  echo "ok: status discovers both one-shot and persistent launchers"
+}
+
+persistent_owner() {
+  fixture persistent-owner
+  for order in child-first owner-first; do
+    printf '  401 /bin/sh /x/clodball-codex t %s 4 %s\n' "$handoff" "$state_dir" > "$case_dir/child"
+    printf '  402 /bin/sh /x/clodball-codex --persistent t %s 4 %s\n' "$handoff" "$state_dir" > "$case_dir/owner"
+    case "$order" in
+      child-first) cat "$case_dir/child" "$case_dir/owner" > "$case_dir/ps.out" ;;
+      owner-first) cat "$case_dir/owner" "$case_dir/child" > "$case_dir/ps.out" ;;
+    esac
+    run_status "$handoff"
+    has '  live launcher: yes pid 402'
+    [ "$(grep -c '^Launcher state ' "$case_dir/out")" -eq 1 ] || fail 'persistent state listed twice'
+  done
+  echo 'ok: persistent owner is preferred to its internal launcher in either process order'
+}
+
+persistent_receipts() {
+  fixture persistent-receipts
+  printf '%s\n' "$state_dir" > "$state_dir/run-path.txt"
+  printf '2026-03-01T12:00:00Z\n' > "$state_dir/failed-at.txt"
+  printf '2026-03-01T12:10:00Z\n' > "$state_dir/closed-at.txt"
+  run_status "$handoff" "$state_dir"
+  has '  failed acknowledgement: 2026-03-01T12:00:00Z'
+  has '  closed acknowledgement: 2026-03-01T12:10:00Z'
+  echo 'ok: failed and closed acknowledgements appear in status'
+}
+
+persistent_checkpoint() {
+  fixture persistent-checkpoint
+  printf '42\n12345 6789\n' > "$state_dir/checkpoint.txt"
+  run_status "$handoff" "$state_dir"
+  has '  handled cursor: 42'
+  has '  handled prefix checksum: 12345 6789'
+  echo 'ok: persistent checkpoint cursor and checksum appear in status'
+}
+
+persistent_phases() {
+  fixture persistent-phases
+  for phase in retry-wait waiting-for-completion; do
+    printf '%s\n' "$phase" > "$state_dir/phase.txt"
+    run_status "$handoff" "$state_dir"
+    has '  note: recorded phase is stale; no launcher process is running'
+    printf '  402 /bin/sh /x/clodball-codex --persistent t %s 4 %s\n' "$handoff" "$state_dir" > "$case_dir/ps.out"
+    run_status "$handoff" "$state_dir"
+    lacks 'recorded phase is stale'
+    : > "$case_dir/ps.out"
+  done
+  echo 'ok: persistent waiting phases are stale only without a live launcher'
 }
 
 queued() {
@@ -410,6 +466,10 @@ bad_args() {
 }
 
 case "${1:-all}" in
+  persistent-owner) persistent_owner ;;
+  persistent-receipts) persistent_receipts ;;
+  persistent-checkpoint) persistent_checkpoint ;;
+  persistent-phases) persistent_phases ;;
   live) live ;;
   duplicate) duplicate ;;
   stale) stale ;;
@@ -429,6 +489,6 @@ case "${1:-all}" in
   malformed-bytes) malformed_bytes ;;
   read-only) read_only ;;
   bad-args) bad_args ;;
-  all) live; duplicate; stale; live_launcher; ps_failed; queued; uncertain; acknowledgements; alerts; watcher_recovery; missing_evidence; skill_installs; requests; kickoff_owners; multi_ask; same_stamp; malformed_bytes; read_only; bad_args ;;
+  all) persistent_phases; persistent_checkpoint; persistent_receipts; persistent_owner; live; duplicate; stale; live_launcher; ps_failed; queued; uncertain; acknowledgements; alerts; watcher_recovery; missing_evidence; skill_installs; requests; kickoff_owners; multi_ask; same_stamp; malformed_bytes; read_only; bad_args ;;
   *) fail "unknown test: $1" ;;
 esac

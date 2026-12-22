@@ -164,15 +164,18 @@ it does not prove a stall or repair the peer's wait. The skill gives
 the revalidation and ending rules. Exit 2 means invalid arguments,
 an unreadable file, or a failed poll.
 
-Codex uses the packaged `scripts/clodball-codex` launcher in its owned
-tmux window. A failed watcher queues a recovery check with the exit status
+Codex starts `scripts/clodball-codex --persistent` once in its own tmux
+window. The launcher keeps the window open between checks, so normal
+updates need no further tmux approval. A failed watcher queues a recovery check with the exit status
 and diagnostic path. A normal wake queues one check. The launcher monitors for a
 start acknowledgement for up to five minutes. A missing acknowledgement
 leaves a warning; it never resends. Each launch preserves its receipts,
 including separate `started` and `handled` acknowledgements from the check.
-The completed check saves its read position and re-arms the launcher. The
-skill specifies its arguments and status files; projects need no custom
-watch-and-queue script.
+Each completed check returns its snapshot's line count and checksum. The
+launcher resumes from that position, including any entries that arrived
+during the check. The older four-argument command still runs once. See
+[the Codex procedure](skills/clodBall/references/codex.md) for upgrades
+and recovery.
 
 `scripts/clodball-status <absolute handoff path> [<absolute state dir> ...]`
 prints what the files and processes show about a handoff, its watchers,
@@ -202,8 +205,9 @@ Codex command. They
 check one queued message with the stall limit when applicable,
 failed or unexpected confirmations, and stale
 status cleanup, receipt history, and missing or observed acknowledgements
-without sending live messages. A fast-check test replaces the owned tmux
-window while its previous monitor is still sleeping, then verifies re-arming.
+without sending live messages. Persistent mode covers successive checks
+and an entry that arrives while the first check is in progress. The older
+one-shot mode also has a test for replacing a sleeping monitor in tmux.
 
 ## Where the rest lives
 

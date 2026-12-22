@@ -705,6 +705,254 @@ SH
   echo 'ok: real tmux rearm replaces a sleeping monitor, queues the next unread entry once, preserves receipts and cursor, and stops owned launchers'
 }
 
+persistent() {
+  fixture persistent
+  ready
+  rm "$case_dir/bin/sleep"
+  export CODEX_TEST_HANDOFF="$handoff"
+  cat > "$case_dir/bin/codex" <<'SH'
+#!/bin/sh
+set -eu
+printf 'call\n' >> "$CODEX_TEST_CASE/calls"
+printf '%s\n' "$@" >> "$CODEX_TEST_CASE/args"
+run=$(cat "$CODEX_TEST_STATE/current-run.txt")
+"$CODEX_TEST_LAUNCHER" ack started "$run"
+if [ "$(wc -l < "$CODEX_TEST_CASE/calls" | tr -d '[:space:]')" -eq 1 ]; then
+  cp "$CODEX_TEST_HANDOFF" "$CODEX_TEST_CASE/snapshot"
+  n=$(wc -l < "$CODEX_TEST_CASE/snapshot" | tr -d '[:space:]')
+  b=$(cksum < "$CODEX_TEST_CASE/snapshot")
+  printf '\n## agy → cx: appended during handling — 2000-01-01T00:00:02Z\n\nBall: cx\n' >> "$CODEX_TEST_HANDOFF"
+  "$CODEX_TEST_LAUNCHER" ack handled "$run" "$n" "$b"
+else
+  "$CODEX_TEST_LAUNCHER" ack closed "$run"
+fi
+printf 'Queued message %s for thread %s.\n' "$CODEX_TEST_MESSAGE_ID" "$CODEX_TEST_THREAD"
+SH
+  PATH="$case_dir/bin:$PATH" "$launcher" --persistent "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  persistent_pid=$!
+  background_pids=$persistent_pid
+  attempt=0
+  while kill -0 "$persistent_pid" 2>/dev/null && [ "$attempt" -lt 100 ]; do
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+  if kill -0 "$persistent_pid" 2>/dev/null; then fail 'persistent launcher did not finish two checks'; fi
+  wait "$persistent_pid" || fail "persistent launch failed: $(cat "$case_dir/stderr")"
+  background_pids=
+  [ "$(wc -l < "$case_dir/calls" | tr -d '[:space:]')" -eq 2 ] || fail 'persistent launch missed append during handling'
+  [ "$(cat "$state_dir/phase.txt")" = closed ] || fail 'closed acknowledgement did not stop persistent launch'
+  [ "$(find "$state_dir/runs" -type d -name 'run.*' | wc -l | tr -d '[:space:]')" -eq 2 ] || fail 'persistent launch reused a run'
+  grep -Fq 'Do not restart' "$case_dir/args" || fail 'persistent callback asks for manual restart'
+  n=$(wc -l < "$case_dir/snapshot" | tr -d '[:space:]')
+  grep -Fq "The saved cursor is $n." "$case_dir/args" || fail 'second callback reused initial cursor'
+  printf '%s\n%s\n' "$n" "$(cksum < "$case_dir/snapshot")" > "$case_dir/expected"
+  cmp "$case_dir/expected" "$state_dir/checkpoint.txt" || fail 'wrong snapshot checkpoint'
+  echo 'ok: one persistent launcher handles two real wakes, preserves an append during handling, and stops on closure'
+}
+
+persistent_cancel() {
+  fixture persistent-cancel
+  ready
+  rm "$case_dir/bin/sleep"
+  cat > "$case_dir/bin/codex" <<'SH'
+#!/bin/sh
+printf '%s\n' "$$" > "$CODEX_TEST_CASE/queue-pid"
+exec /bin/sleep 60
+SH
+  PATH="$case_dir/bin:$PATH" "$launcher" --persistent "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  persistent_pid=$!
+  background_pids=$persistent_pid
+  attempt=0
+  while [ ! -s "$case_dir/queue-pid" ]; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 100 ] || fail 'queue process did not start'
+    sleep 0.1
+  done
+  queue_pid=$(cat "$case_dir/queue-pid")
+  background_pids="$persistent_pid $queue_pid"
+  kill -TERM "$persistent_pid"
+  attempt=0
+  while kill -0 "$persistent_pid" 2>/dev/null; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 30 ] || fail 'persistent stop blocked on its queue process'
+    sleep 0.1
+  done
+  if wait "$persistent_pid"; then fail 'cancelled persistent launcher succeeded'; fi
+  if kill -0 "$queue_pid" 2>/dev/null; then fail 'persistent stop orphaned the queue process'; fi
+  background_pids=
+  [ "$(cat "$state_dir/phase.txt")" = queue-outcome-uncertain ] || fail 'stop hid a possibly delivered callback'
+  echo 'ok: persistent stop terminates its in-flight queue process and records uncertainty'
+}
+
+persistent_failed() {
+  fixture persistent-failed
+  ready
+  cat > "$case_dir/bin/sleep" <<'SH'
+#!/bin/sh
+printf '%s\n' "$1" >> "$CODEX_TEST_CASE/sleeps"
+/bin/sleep 0.01
+SH
+  cat > "$case_dir/bin/codex" <<'SH'
+#!/bin/sh
+set -eu
+printf 'call\n' >> "$CODEX_TEST_CASE/calls"
+run=$(cat "$CODEX_TEST_STATE/current-run.txt")
+"$CODEX_TEST_LAUNCHER" ack started "$run"
+if [ "$(wc -l < "$CODEX_TEST_CASE/calls" | tr -d '[:space:]')" -eq 1 ]; then
+  "$CODEX_TEST_LAUNCHER" ack failed "$run"
+else
+  "$CODEX_TEST_LAUNCHER" ack closed "$run"
+fi
+printf 'Queued message %s for thread %s.\n' "$CODEX_TEST_MESSAGE_ID" "$CODEX_TEST_THREAD"
+SH
+  PATH="$case_dir/bin:$PATH" "$launcher" --persistent "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  persistent_pid=$!
+  background_pids=$persistent_pid
+  attempt=0
+  while kill -0 "$persistent_pid" 2>/dev/null && [ "$attempt" -lt 100 ]; do
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+  if kill -0 "$persistent_pid" 2>/dev/null; then fail 'failed check never retried'; fi
+  wait "$persistent_pid" || fail 'failed check retry failed'
+  background_pids=
+  [ "$(wc -l < "$case_dir/calls" | tr -d '[:space:]')" -eq 2 ] || fail 'failed check did not retain unread request'
+  grep -Fxq 30 "$case_dir/sleeps" || fail 'failed check omitted retry delay'
+  [ ! -e "$state_dir/checkpoint.txt" ] || fail 'failed check advanced checkpoint'
+  echo 'ok: failed check waits 30 seconds and retries its unread request without advancing progress'
+}
+
+persistent_receipt() {
+  fixture persistent-receipt
+  ready
+  rm "$case_dir/bin/sleep"
+  PATH="$case_dir/bin:$PATH" "$launcher" --persistent "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  persistent_pid=$!
+  background_pids=$persistent_pid
+  attempt=0
+  until [ -s "$state_dir/current-run.txt" ] && [ -s "$(cat "$state_dir/current-run.txt")/queued-at.txt" ]; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 100 ] || fail 'persistent launch never queued'
+    sleep 0.1
+  done
+  run_dir=$(cat "$state_dir/current-run.txt")
+  "$launcher" ack started "$run_dir"
+  printf '#!/bin/sh\nexit 1\n' > "$case_dir/bin/date"
+  chmod +x "$case_dir/bin/date"
+  if PATH="$case_dir/bin:$PATH" "$launcher" ack closed "$run_dir"; then fail 'failed receipt reported success'; fi
+  sleep 1.3
+  kill -0 "$persistent_pid" 2>/dev/null || fail 'launcher acted on an incomplete closure receipt'
+  "$launcher" ack closed "$run_dir"
+  attempt=0
+  while kill -0 "$persistent_pid" 2>/dev/null; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 100 ] || fail "closure retry did not stop launcher"
+    sleep 0.1
+  done
+  wait "$persistent_pid" || fail "closure retry failed"
+  background_pids=
+  [ -s "$run_dir/closed-at.txt" ] || fail 'missing closure receipt'
+  echo 'ok: incomplete receipt holds the launcher until the same acknowledgement succeeds'
+}
+
+persistent_repeat() {
+  fixture persistent-repeat
+  ready
+  export CLODBALL_BASELINE='1 2'
+  cat > "$case_dir/bin/sleep" <<'SH'
+#!/bin/sh
+echo "$1" >> "$CODEX_TEST_CASE/delays"
+exec /bin/sleep 0.01
+SH
+  cat > "$case_dir/bin/codex" <<'SH'
+#!/bin/sh
+set -eu
+echo call >> "$CODEX_TEST_CASE/calls"
+[ "$(wc -l < "$CODEX_TEST_CASE/calls")" -le 3 ] || exit 4
+run=$(cat "$CODEX_TEST_STATE/current-run.txt")
+"$CODEX_TEST_LAUNCHER" ack started "$run"
+"$CODEX_TEST_LAUNCHER" ack handled "$run" "$(cat "$CODEX_TEST_STATE/cursor.txt")" '1 2'
+printf 'Queued message %s for thread %s.\n' "$CODEX_TEST_MESSAGE_ID" "$CODEX_TEST_THREAD"
+SH
+  if PATH="$case_dir/bin:$PATH" "$launcher" --persistent "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"; then
+    fail 'repeated position reported success'
+  fi
+  unset CLODBALL_BASELINE
+  [ "$(wc -l < "$case_dir/calls")" -eq 3 ] || fail 'identical progress queued a fourth model turn'
+  [ "$(grep -cx 30 "$case_dir/delays")" -eq 2 ] || fail 'retry delay missing'
+  grep -Fq 'no progress' "$(cat "$state_dir/current-run.txt")/alert.txt" || fail 'no alert for repeated position'
+  echo 'ok: identical progress is delayed and bounded'
+}
+
+persistent_uncertain() {
+  fixture persistent-uncertain
+  printf "0\n1 0\n" > "$state_dir/checkpoint.txt"
+  export CLODBALL_BASELINE="123 10"
+  ready
+  rm "$case_dir/bin/sleep"
+  cat > "$case_dir/bin/codex" <<'SH'
+#!/bin/sh
+echo call >> "$CODEX_TEST_CASE/calls"
+echo unexpected
+SH
+  PATH="$case_dir/bin:$PATH" "$launcher" --persistent "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  persistent_pid=$!
+  background_pids=$persistent_pid
+  attempt=0
+  until grep -qs '^queue-outcome-uncertain$' "$state_dir/phase.txt"; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 100 ] || fail 'missing uncertain phase'
+    sleep 0.1
+  done
+  run_dir=$(cat "$state_dir/current-run.txt")
+  sleep 0.2
+  unset CLODBALL_BASELINE
+  [ "$(head -n 1 "$state_dir/checkpoint.txt")" = "$cursor" ] || fail "startup left stale checkpoint"
+  kill -0 "$persistent_pid" 2>/dev/null || fail 'uncertain receipt stranded a late callback'
+  "$launcher" ack started "$run_dir"
+  kill -TERM "$persistent_pid"
+  wait "$persistent_pid" || :
+  background_pids=
+  if "$launcher" ack handled "$run_dir" "$cursor" '1 2' 2> "$case_dir/err"; then fail 'dead owner silently accepted completion'; fi
+  grep -Fq 'launcher is not running' "$case_dir/err" || fail 'missing restart guidance'
+  [ -s "$run_dir/handled-at.txt" ] || fail 'lost progress after stop'
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'uncertain check resent'
+  echo 'ok: uncertain queue waits for callback and a late completion warns after owner exit'
+}
+
+persistent_wait() {
+  fixture persistent-wait
+  export CLODBALL_BASELINE="1 2"
+  ready
+  rm "$case_dir/bin/sleep"
+  PATH="$case_dir/bin:$PATH" "$launcher" --persistent "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  persistent_pid=$!
+  background_pids=$persistent_pid
+  attempt=0
+  while [ ! -s "$state_dir/current-run.txt" ] || [ ! -s "$(cat "$state_dir/current-run.txt")/queued-at.txt" ]; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 100 ] || fail 'persistent launch never queued'
+    sleep 0.1
+  done
+  run_dir=$(cat "$state_dir/current-run.txt")
+  sleep 1.2
+  kill -0 "$persistent_pid" || fail 'persistent launcher exited before a late acknowledgement'
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'missing acknowledgement duplicated a callback'
+  "$launcher" ack started "$run_dir"
+  if "$launcher" ack handled "$run_dir" invalid '1 2' 2> "$case_dir/ack.err"; then fail 'invalid cursor accepted'; fi
+  [ ! -e "$run_dir/completion.txt" ] || fail 'invalid cursor published progress'
+  if "$launcher" ack handled "$run_dir" "$cursor" '1 2
+3 4' 2> "$case_dir/ack.err"; then fail 'multiline checksum accepted'; fi
+  "$launcher" ack handled "$run_dir" "$cursor" '1 2'
+  if "$launcher" ack handled "$run_dir" "$cursor" '3 4' 2> "$case_dir/ack.err"; then fail 'conflicting progress accepted'; fi
+  kill -TERM "$persistent_pid"
+  if wait "$persistent_pid"; then fail 'stopped launcher succeeded'; fi
+  background_pids=
+  unset CLODBALL_BASELINE
+  [ "$(cat "$run_dir/phase.txt")" = stopped ] || fail 'owner stop left a pending phase'
+  echo 'ok: late acknowledgements keep one callback pending, validate progress, and preserve its first value'
+}
+
 invalid_thread() {
   fixture invalid-thread
   ready
@@ -766,6 +1014,13 @@ invalid_rearm() {
 }
 
 case "${1:-all}" in
+  persistent) persistent ;;
+  persistent-cancel) persistent_cancel ;;
+  persistent-failed) persistent_failed ;;
+  persistent-receipt) persistent_receipt ;;
+  persistent-repeat) persistent_repeat ;;
+  persistent-uncertain) persistent_uncertain ;;
+  persistent-wait) persistent_wait ;;
   success) success ;;
   stall-wake) stall_wake ;;
   watcher-failure) watcher_failure ;;
@@ -790,6 +1045,6 @@ case "${1:-all}" in
   uppercase-thread) uppercase_thread ;;
   unexpected-poll) unexpected_poll ;;
   invalid-rearm) invalid_rearm ;;
-  all) success; stall_wake; watcher_failure; watcher_receipt; rewrite_wake; malformed_wake; diagnostic_receipts; recovery_dedup; recovery_queue; cancellation; unexpected_kill; recovery_health; watchdog_cancellation; queue_failure; queue_receipt; state_reuse; acknowledgements; uncertain_acknowledgements; watchdog; tmux_rearm; invalid_thread; uppercase_thread; unexpected_poll; invalid_rearm ;;
+  all) persistent_repeat; persistent_uncertain; persistent; persistent_cancel; persistent_failed; persistent_receipt; persistent_wait; success; stall_wake; watcher_failure; watcher_receipt; rewrite_wake; malformed_wake; diagnostic_receipts; recovery_dedup; recovery_queue; cancellation; unexpected_kill; recovery_health; watchdog_cancellation; queue_failure; queue_receipt; state_reuse; acknowledgements; uncertain_acknowledgements; watchdog; tmux_rearm; invalid_thread; uppercase_thread; unexpected_poll; invalid_rearm ;;
   *) fail "unknown test: $1" ;;
 esac

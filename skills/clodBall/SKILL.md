@@ -111,8 +111,10 @@ Re: <timestamp of the entry this answers>
    acknowledgement (`Done: started <title>`, `Ask: none`, `Ball:` you).
 5. If nothing is new for you, say "no change" and append nothing.
 6. Keep the snapshot's line count and cksum baseline with your open requests,
-   and remove the snapshot. Re-arm with both. Never count the live file after
-   you reply: that skips entries appended during your check.
+   and remove the snapshot. In Codex, pass both values to the persistent
+   launcher with `ack handled` as described in [the Codex procedure](references/codex.md).
+   Other hosts re-arm with both values. Counting the live file after you
+   reply can skip entries appended during your check.
 
 ## Direction and disagreement
 
@@ -148,7 +150,8 @@ progress entry more often than that.
 - Agy: run it with `run_command` and a short `WaitMsBeforeAsync`. Leave
   `IsDaemon` false and `NotificationTimeoutSeconds` unset. Keep the task ID.
   Stop it with `manage_task` kill, then verify its status.
-- Codex: use the packaged launcher (the Codex reference).
+- Codex: start `clodball-codex --persistent` once in the owned tmux window.
+  The launcher re-arms after each successful callback. Leave the window running.
 
 ## Ending
 

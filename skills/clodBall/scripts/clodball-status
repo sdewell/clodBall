@@ -25,7 +25,8 @@ for path in "$handoff" "$@"; do
   case "$path" in /*) ;; *) die "path must be absolute: $path" ;; esac
 done
 
-# Lines of "pid<TAB>agent<TAB>cursor<TAB>state" for processes whose command is
+# Lines of "pid<TAB>agent<TAB>cursor<TAB>state", plus persistent-owner flag
+# for launchers, for processes whose command is
 # the script $1 (directly, or as the second word after a plain shell) and whose
 # first path argument is this handoff. A wrapper that only mentions the script
 # later in its arguments is not a match.
@@ -42,6 +43,8 @@ procs() {
         if (b !~ /^(sh|bash|dash)$/ || base(word(s)) != ENVIRON["KIND"]) next
         s = drop(s)
       }
+      persistent = 0
+      if (ENVIRON["KIND"] == "clodball-codex" && word(s) == "--persistent") { persistent = 1; s = drop(s) }
       first = word(s); s = drop(s)
       h = ENVIRON["H"]
       if (index(s, h) != 1) next
@@ -52,7 +55,7 @@ procs() {
         n = split(s, w, /[ \t]+/)
         print pid "\t" first "\t" w[n] "\t"
       } else {
-        print pid "\t" first "\t" word(s) "\t" drop(s)
+        print pid "\t" first "\t" word(s) "\t" drop(s) "\t" persistent
       }
     }'
 }
@@ -151,19 +154,24 @@ entries=
     fi
     phase=
     [ -r "$run/phase.txt" ] && { IFS= read -r phase < "$run/phase.txt" || :; }
-    pid=$(printf '%s\n' "$launchers" | D=$dir awk -F'\t' '$4 == ENVIRON["D"] { print $1; exit }')
+    pid=$(printf '%s\n' "$launchers" | D=$dir awk -F'\t' '$4 == ENVIRON["D"] { if (!pid || $5 == 1) pid = $1 } END { print pid }')
     receipt=
     [ -r "$run/queue.out" ] && { IFS= read -r receipt < "$run/queue.out" || :; }
     echo "Launcher state $dir:"
+    if [ -r "$dir/checkpoint.txt" ]; then
+      awk 'NR == 1 { print "  handled cursor: " $0 } NR == 2 { print "  handled prefix checksum: " $0 }' "$dir/checkpoint.txt"
+    fi
     if [ -r "$run/run-path.txt" ]; then
       echo "  run: $run"
-      for field in queued-at started-at handled-at watcher-status; do
+      for field in queued-at started-at handled-at failed-at closed-at watcher-status; do
         value=
         [ -r "$run/$field.txt" ] && { IFS= read -r value < "$run/$field.txt" || :; }
         case "$field" in
           queued-at) label='queued at' ;;
           started-at) label='started acknowledgement' ;;
           handled-at) label='handled acknowledgement' ;;
+          failed-at) label='failed acknowledgement' ;;
+          closed-at) label='closed acknowledgement' ;;
           watcher-status) label='watcher exit' ;;
         esac
         echo "  $label: ${value:-not recorded}"
@@ -187,7 +195,7 @@ entries=
     elif [ -n "$pid" ]; then echo "  live launcher: yes pid $pid"; else echo '  live launcher: no'; fi
     echo "  receipt: ${receipt:-none}"
     case "$phase:$pid" in
-      watching:|queuing:) echo '  note: recorded phase is stale; no launcher process is running' ;;
+      watching:|queuing:|retry-wait:|waiting-for-completion:) echo '  note: recorded phase is stale; no launcher process is running' ;;
       queued:)
         if [ -r "$run/run-path.txt" ]; then
           echo '  note: launcher exited; inspect acknowledgement receipts and alerts'

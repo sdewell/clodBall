@@ -119,3 +119,6 @@ Check existing evidence before you repeat a consequential action.
 A restart after a stop in the same session is not a lost cursor: start
 from the saved cursor, never from your own last entry. A restarted
 session runs one check before it arms a watcher.
+For persistent Codex callbacks, use the [Codex acknowledgements](codex.md#handle-a-callback)
+where these instructions call for re-arming. The launcher handles the delay
+after a failed check.
