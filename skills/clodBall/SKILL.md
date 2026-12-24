@@ -102,19 +102,17 @@ Re: <timestamp of the entry this answers>
    from line 1 if there is none.
 2. If an unread entry is titled `closed — confirmed`, stop your watcher,
    append nothing, and tell the user that the goal was met.
-3. For each entry with `Ball:` you, or an `Ask:` addressed to you that no
-   reply has closed, do the work within the project's own rules. Then append
-   one reply with `Re:`. Only a reply that settles a request through `Re:`,
-   replaces it, or shows its work done closes it. A `started`
-   acknowledgement leaves it open.
+3. For each entry with `Ball:` you, or an `Ask:` to you that no reply has
+   closed, do the work under the project's rules. Then append one reply with
+   `Re:`. Only a reply that settles a request through `Re:`, replaces it, or
+   shows its work done closes it. A `started` acknowledgement leaves it open.
 4. If the work will outlast one interval, first append a one-line
    acknowledgement (`Done: started <title>`, `Ask: none`, `Ball:` you).
 5. If nothing is new for you, say "no change" and append nothing.
 6. Keep the snapshot's line count and cksum baseline with your open requests,
-   and remove the snapshot. In Codex, pass both values to the persistent
-   launcher with `ack handled` as described in [the Codex procedure](references/codex.md).
-   Other hosts re-arm with both values. Counting the live file after you
-   reply can skip entries appended during your check.
+   and remove the snapshot. Re-arm with both. Codex instead passes both to
+   `ack handled` ([Codex procedure](references/codex.md)). Counting the live
+   file after you reply can skip entries appended during your check.
 
 ## Direction and disagreement
 
