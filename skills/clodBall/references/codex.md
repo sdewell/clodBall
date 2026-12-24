@@ -36,8 +36,14 @@ polls every 30 seconds by default. A queued check waits for an idle thread.
 
 ## Handle a callback
 
-Use the launcher and run directory quoted in the callback. Keep that run
-directory for all acknowledgements, even if the latest run changes.
+Use the exact launcher and run directory from this callback for every
+acknowledgement. Never reuse a saved command from a previous check.
+For a stale run, compare the path quoted in the original callback with
+`$state_dir/current-run.txt`, two levels above the run directory. If they
+match, retry with the quoted path and this check's values. Otherwise
+keep any snapshot position and open requests for reconciliation. Check
+the old completion and timestamp for prior success, then ignore the
+superseded callback. Never transfer progress between runs.
 
 1. Run the callback's `ack started` command before taking the snapshot.
 2. Handle the locked snapshot and save its complete line count and checksum
@@ -73,8 +79,9 @@ directory for all acknowledgements, even if the latest run changes.
    Verify the launcher exited. For a stop outside a callback, stop only the
    verified owned window and confirm it exited. Report the stop.
 
-If an acknowledgement fails, inspect the run and report the error.
-Retry the same acknowledgement after correcting the problem. A decision
+If the launcher saved the receipt but exited, follow the resume procedure
+below. For other errors, report the failure. Stop if you cannot verify
+the run. Retry only after correcting the problem on the current run. A decision
 in `completion.txt` takes effect only with its matching timestamp file
 (`handled-at.txt`, `failed-at.txt` or `closed-at.txt`). A conflicting
 decision cannot replace it.

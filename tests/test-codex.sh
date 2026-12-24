@@ -716,6 +716,19 @@ set -eu
 printf 'call\n' >> "$CODEX_TEST_CASE/calls"
 printf '%s\n' "$@" >> "$CODEX_TEST_CASE/args"
 run=$(cat "$CODEX_TEST_STATE/current-run.txt")
+if [ -s "$CODEX_TEST_CASE/previous" ]; then
+  previous=$(cat "$CODEX_TEST_CASE/previous")
+  for action in started handled failed closed; do
+    set -- "$action" "$previous"
+    if [ "$action" = handled ]; then
+      set -- "$@" "$(sed -n '2p' "$previous/completion.txt")" "$(sed -n '3p' "$previous/completion.txt")"
+    fi
+    if "$CODEX_TEST_LAUNCHER" ack "$@" 2> "$CODEX_TEST_CASE/$action.err"; then
+      echo "$action" >> "$CODEX_TEST_CASE/accepted-stale"
+    fi
+  done
+fi
+printf '%s\n' "$run" > "$CODEX_TEST_CASE/previous"
 "$CODEX_TEST_LAUNCHER" ack started "$run"
 if [ "$(wc -l < "$CODEX_TEST_CASE/calls" | tr -d '[:space:]')" -eq 1 ]; then
   cp "$CODEX_TEST_HANDOFF" "$CODEX_TEST_CASE/snapshot"
@@ -739,6 +752,12 @@ SH
   if kill -0 "$persistent_pid" 2>/dev/null; then fail 'persistent launcher did not finish two checks'; fi
   wait "$persistent_pid" || fail "persistent launch failed: $(cat "$case_dir/stderr")"
   background_pids=
+  [ ! -e "$case_dir/accepted-stale" ] || fail "accepted stale acknowledgement: $(cat "$case_dir/accepted-stale")"
+  grep -Fq 'completion.txt' "$case_dir/handled.err" || fail 'missing guidance to verify prior completion'
+  for action in started handled failed closed; do
+    grep -Fq 'stale run' "$case_dir/$action.err" || fail "missing stale $action warning"
+    grep -Fq "$(cat "$state_dir/current-run.txt")" "$case_dir/$action.err" || fail 'missing current run for comparison'
+  done
   [ "$(wc -l < "$case_dir/calls" | tr -d '[:space:]')" -eq 2 ] || fail 'persistent launch missed append during handling'
   [ "$(cat "$state_dir/phase.txt")" = closed ] || fail 'closed acknowledgement did not stop persistent launch'
   [ "$(find "$state_dir/runs" -type d -name 'run.*' | wc -l | tr -d '[:space:]')" -eq 2 ] || fail 'persistent launch reused a run'
@@ -893,6 +912,7 @@ persistent_uncertain() {
   cat > "$case_dir/bin/codex" <<'SH'
 #!/bin/sh
 echo call >> "$CODEX_TEST_CASE/calls"
+printf '%s\n' "$@" > "$CODEX_TEST_CASE/args"
 echo unexpected
 SH
   PATH="$case_dir/bin:$PATH" "$launcher" --persistent "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" &
@@ -909,10 +929,13 @@ SH
   unset CLODBALL_BASELINE
   [ "$(head -n 1 "$state_dir/checkpoint.txt")" = "$cursor" ] || fail "startup left stale checkpoint"
   kill -0 "$persistent_pid" 2>/dev/null || fail 'uncertain receipt stranded a late callback'
-  "$launcher" ack started "$run_dir"
   kill -TERM "$persistent_pid"
   wait "$persistent_pid" || :
   background_pids=
+  if "$launcher" ack started "$run_dir" 2> "$case_dir/err"; then fail 'missing owner went unnoticed'; fi
+  [ -s "$run_dir/started-at.txt" ] || fail 'lost start receipt after owner exit'
+  grep -Fq 'launcher is not running' "$case_dir/err" || fail 'missing owner warning'
+  grep -Fq 'finish the pending check before restarting' "$case_dir/args" || fail 'missing pending check recovery guidance'
   if "$launcher" ack handled "$run_dir" "$cursor" '1 2' 2> "$case_dir/err"; then fail 'dead owner silently accepted completion'; fi
   grep -Fq 'launcher is not running' "$case_dir/err" || fail 'missing restart guidance'
   [ -s "$run_dir/handled-at.txt" ] || fail 'lost progress after stop'

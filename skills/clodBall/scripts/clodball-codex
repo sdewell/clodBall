@@ -40,6 +40,12 @@ if [ "${1:-}" = ack ]; then
   IFS= read -r recorded_run < "$run_dir/run-path.txt" || die 'unreadable launch identity'
   [ "$recorded_run" = "$run_dir" ] || die 'run directory does not match its recorded identity'
   [ -s "$run_dir/queue-requested-at.txt" ] || die 'launch has not attempted to queue a check'
+  if [ -f "$run_dir/persistent.txt" ]; then
+    # A cached command can name a completed run under the same live owner.
+    IFS= read -r active_run < "${run_dir%/runs/*}/current-run.txt" || die 'cannot verify current run'
+    [ "$active_run" = "$run_dir" ] ||
+      die "stale run $run_dir. Current run is $active_run. If the original callback names the current run, retry with that path and this check's values. Otherwise inspect the old completion.txt and matching timestamp for prior success. Never transfer progress between runs."
+  fi
   if [ "$acknowledgement" = handled ]; then
     [ -s "$run_dir/started-at.txt" ] || die 'record started before handled'
   fi
@@ -382,13 +388,14 @@ Re-arm only after the fault is resolved and the collaboration remains active, us
 fi
 if [ "$persistent" = 1 ]; then
   message="\$clodBall check: $check_kind in $handoff
+Use the exact command below, never a cached run path. For a stale run, retry with this callback's path only if it matches the current run. Otherwise retain any snapshot position and open requests, then ignore the superseded callback. If you cannot verify the run, stop and report the error.
 Before reading the snapshot, run: $quoted_launcher ack started $quoted_run
 The saved cursor is $cursor. Handle a locked snapshot. Count complete lines with wc -l. Use cksum < /dev/null for zero lines, otherwise head -n CURSOR SNAPSHOT | cksum. Exclude any unterminated tail.
 Then run: $quoted_launcher ack handled $quoted_run CURSOR 'CRC BYTES'
 Replace CURSOR and CRC BYTES with that snapshot's values. Do not restart the launcher; it resumes automatically.
 If the check fails, run: $quoted_launcher ack failed $quoted_run
 On user stop or confirmed closure, run: $quoted_launcher ack closed $quoted_run
-If the launcher is not running, report the interruption and follow the resume procedure. Never override a stop."
+If the receipt was saved but the launcher is not running, report the interruption. Check for a user stop, closure, expired window or replacement. If none applies, finish the pending check before restarting per the resume procedure. Never override a stop."
   if [ "$prior_repeats" = 2 ]; then
     message="$message
 Two checks made no progress. If this check fails or returns the same position again, report the retry limit to the user. The launcher will stop to prevent duplicate checks."
