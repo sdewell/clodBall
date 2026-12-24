@@ -217,6 +217,39 @@ defaults() {
   echo 'ok: omitted interval defaults; explicit interval still accepted; bad cursor refused'
 }
 
+live_update() {
+  fixture
+  # The compatibility wrapper forwards to the packaged implementation.
+  source_watch=$watch
+  if cmp -s "$watch" "$here/../bin/clodball-watch"; then
+    source_watch="$here/../skills/clodBall/scripts/clodball-watch"
+  fi
+  cp "$source_watch" "$tmp/clodball-watch"
+  cp "$here/../skills/clodBall/scripts/clodball-append" "$tmp/"
+  # Shift the running script's offsets. A fresh invocation must see exit 77.
+  cat > "$tmp/sleep" <<'SH'
+#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+[ ! -e "$dir/updated" ] || exit 1
+touch "$dir/updated"
+awk 'BEGIN { print "#!/bin/sh"; for (i=0; i<4096; i++) print "exit 77" }' > "$dir/clodball-watch"
+printf '\n## cx → claude: review — 2026-01-01T00:05Z\n\nBall: claude\n' >> "$dir/HANDOFF.md"
+SH
+  chmod +x "$tmp/sleep"
+  if PATH="$tmp:$PATH" "$tmp/clodball-watch" claude "$f" "$cursor" > "$tmp/out"; then
+    result=0
+  else
+    result=$?
+  fi
+  [ -e "$tmp/updated" ] && [ "$result" -eq 0 ] &&
+    [ "$(cat "$tmp/out")" = "clodball: new entry for claude in $f" ] ||
+    { echo "FAIL: watcher changed during polling (exit $result)"; exit 1; }
+  if "$tmp/clodball-watch" claude "$f" "$cursor"; then result=0; else result=$?; fi
+  [ "$result" -eq 77 ] || { echo 'FAIL: next watcher missed the update'; exit 1; }
+  echo 'ok: a running watcher finishes its wake and the next launch reads the update'
+}
+
 output() {
   fixture
   printf '\n## cx → claude: review — 2026-01-01T00:05Z\n\nBall: claude\n' >> "$f"
@@ -717,6 +750,7 @@ baseline_input() {
 }
 
 case "${1:-all}" in
+  live-update) live_update ;;
   lock-wait) lock_wait ;;
   parser-review) parser_review ;;
   rewrite) rewrite ;;
@@ -738,7 +772,7 @@ case "${1:-all}" in
   output) output ;;
   wrapper) wrapper ;;
   all)
-    groups='baseline asks kickoff rearm headings defaults output wrapper stall stall-routing stall-bystander stall-excluded malformed-bytes rewrite malformed-entries unread-bytes missing-ball baseline-input parser-review lock-wait'
+    groups='baseline asks kickoff rearm headings defaults output live-update wrapper stall stall-routing stall-bystander stall-excluded malformed-bytes rewrite malformed-entries unread-bytes missing-ball baseline-input parser-review lock-wait'
     children=
     for group in $groups; do
       sh "$here/$(basename "$0")" "$group" > "$tmp/$group.log" 2>&1 &

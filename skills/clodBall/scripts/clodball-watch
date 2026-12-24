@@ -22,11 +22,15 @@ sleep_pid=
 snapshot_pid=
 snapshot=
 prefix=
+# Called by the EXIT trap.
+# shellcheck disable=SC2329
 cleanup() {
   [ -z "$snapshot" ] || rm -f "$snapshot"
   [ -z "$prefix" ] || rm -f "$prefix"
 }
 trap cleanup EXIT
+# Called by the signal traps.
+# shellcheck disable=SC2329
 cancel_watch() {
   trap '' HUP INT TERM
   if [ -n "$sleep_pid" ]; then
@@ -250,6 +254,9 @@ stalled() {
   ' "$snapshot"
 }
 
+# Parse the wake and exit together with the loop. A shell that reads more
+# script after a long wait could otherwise execute part of an in-place edit.
+{
 while :; do
   # Keep the wait interruptible and bound a lock held by a stuck writer.
   # The alarm survives exec, so the one owned child is the actual helper.
@@ -335,3 +342,5 @@ while :; do
   fi
 done
 printf 'clodball: %s for %s in %s%s\n' "$kind" "$agent" "$file" "$suffix"
+exit "$?"
+}

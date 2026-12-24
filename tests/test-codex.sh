@@ -104,6 +104,45 @@ SH
   echo 'ok: real watcher uses the saved cursor and default interval, queues one exact check, and preserves handoff and cursor'
 }
 
+live_update() {
+  fixture live-update
+  export CODEX_TEST_HANDOFF="$handoff"
+  # Shift every later byte offset while preserving a valid replacement script.
+  awk 'NR == 1 {
+    print
+    print "if [ \"$1\" = --update-probe ]; then exit 77; fi"
+    for (i = 0; i < 2000; i++) print "# installed launcher update padding"
+    next
+  } { print }' \
+    "$launcher" > "$case_dir/updated-launcher"
+  sh -n "$case_dir/updated-launcher" || fail 'replacement launcher is not valid shell'
+  cat > "$case_dir/bin/sleep" <<'SH'
+#!/bin/sh
+set -eu
+printf '%s\n' "$@" >> "$CODEX_TEST_CASE/sleeps"
+[ ! -e "$CODEX_TEST_CASE/expected-handoff" ] || exit 2
+# Truncate the existing file in place, as an editor can do during installation.
+cat "$CODEX_TEST_CASE/updated-launcher" > "$CODEX_TEST_LAUNCHER"
+printf '\n## claude → cx: review — 2000-01-01T00:00:01Z\n\nAsk: inspect the artifact\nBall: cx\n' >> "$CODEX_TEST_HANDOFF"
+cp "$CODEX_TEST_HANDOFF" "$CODEX_TEST_CASE/expected-handoff"
+SH
+  chmod +x "$case_dir/bin/sleep"
+  run_launcher
+  cmp -s "$case_dir/updated-launcher" "$launcher" || fail 'live update did not reach the fixture launcher'
+  [ "$launch_status" -eq 0 ] || fail "live update interrupted the launcher: $(cat "$case_dir/stderr")"
+  [ "$(cat "$state_dir/phase.txt")" = queued ] || fail 'live update lost the queued phase'
+  [ "$(cat "$case_dir/calls")" = call ] || fail 'live update did not queue exactly once'
+  [ "$(find "$state_dir/runs" -type d -name 'run.*' | wc -l | tr -d '[:space:]')" -eq 1 ] || fail 'live update restarted the launcher'
+  [ "$(cat "$case_dir/sleeps")" = 30 ] || fail 'live update restarted the watcher'
+  expected_args "$thread"
+  cmp -s "$case_dir/expected-args" "$case_dir/args" || fail 'live update queued the wrong callback'
+  cmp -s "$case_dir/expected-handoff" "$handoff" || fail 'live update changed the handoff'
+  [ "$(cat "$state_dir/cursor.txt")" = "$cursor" ] || fail 'live update advanced the saved cursor'
+  if "$launcher" --update-probe; then result=0; else result=$?; fi
+  [ "$result" -eq 77 ] || fail 'next launcher missed the update'
+  echo 'ok: an in-place launcher update during a watcher poll preserves one run and queues one exact check'
+}
+
 stall_wake() {
   fixture stall-wake
   # Only handled entries, the last one handing the ball to claude, in an old file.
@@ -1045,6 +1084,7 @@ case "${1:-all}" in
   persistent-uncertain) persistent_uncertain ;;
   persistent-wait) persistent_wait ;;
   success) success ;;
+  live-update) live_update ;;
   stall-wake) stall_wake ;;
   watcher-failure) watcher_failure ;;
   watcher-receipt) watcher_receipt ;;
@@ -1068,6 +1108,6 @@ case "${1:-all}" in
   uppercase-thread) uppercase_thread ;;
   unexpected-poll) unexpected_poll ;;
   invalid-rearm) invalid_rearm ;;
-  all) persistent_repeat; persistent_uncertain; persistent; persistent_cancel; persistent_failed; persistent_receipt; persistent_wait; success; stall_wake; watcher_failure; watcher_receipt; rewrite_wake; malformed_wake; diagnostic_receipts; recovery_dedup; recovery_queue; cancellation; unexpected_kill; recovery_health; watchdog_cancellation; queue_failure; queue_receipt; state_reuse; acknowledgements; uncertain_acknowledgements; watchdog; tmux_rearm; invalid_thread; uppercase_thread; unexpected_poll; invalid_rearm ;;
+  all) persistent_repeat; persistent_uncertain; persistent; persistent_cancel; persistent_failed; persistent_receipt; persistent_wait; success; live_update; stall_wake; watcher_failure; watcher_receipt; rewrite_wake; malformed_wake; diagnostic_receipts; recovery_dedup; recovery_queue; cancellation; unexpected_kill; recovery_health; watchdog_cancellation; queue_failure; queue_receipt; state_reuse; acknowledgements; uncertain_acknowledgements; watchdog; tmux_rearm; invalid_thread; uppercase_thread; unexpected_poll; invalid_rearm ;;
   *) fail "unknown test: $1" ;;
 esac

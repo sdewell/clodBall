@@ -210,6 +210,11 @@ if [ "${1:-}" = --persistent ]; then
   done
 fi
 
+# Parse the whole one-shot run before waiting. Otherwise an in-place edit
+# can make the shell resume at an old byte offset in the updated script.
+# The shell parses the persistent branch above as one complete if block.
+# Its loop exits the process on termination and launches a new child per run.
+{
 [ "$#" -eq 4 ] || die 'supply thread UUID, absolute handoff path, saved cursor, and absolute state directory'
 thread=$1
 handoff=$2
@@ -479,3 +484,4 @@ while [ ! -s "$state_dir/started-at.txt" ]; do
   fi
 done
 exit "$recovery_status"
+}
