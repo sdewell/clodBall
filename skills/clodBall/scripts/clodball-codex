@@ -1,16 +1,18 @@
 #!/bin/sh
 # Queue checks after the packaged watcher wakes; optional persistent ownership.
 # Usage: clodball-codex [--persistent] <thread-uuid> <absolute-handoff> <saved-cursor> <absolute-state-dir>
+#        clodball-codex begin <absolute-state-dir> | resume <run-dir>
+#        clodball-codex finish <run-dir> <snapshot|resumed> [failed|closed]
 #        clodball-codex ack started <absolute-run-dir>
 #        clodball-codex ack handled <absolute-run-dir> [<cursor> '<CRC> <bytes>']
 #        clodball-codex ack <failed|closed> <absolute-run-dir>
 # Persistent checks publish one immutable completion, then the owner resumes.
 # checkpoint.txt contains the last handled cursor and checksum, one per line.
-# With no completion, the owner waits without resending the queued check.
+# A rejected stale start plus a missed start deadline permits one reminder.
 # The caller owns the state directory and prevents overlapping launches.
 # CLODBALL_ACK_TIMEOUT sets the start acknowledgement timeout in seconds (default 300).
 # CLODBALL_BASELINE is inherited by the watcher from the handled snapshot.
-# A timeout records an alert; it never queues again or changes queue success to failure.
+# At the stall limit one run-specific reminder offers a fresh snapshot.
 # Exit 2 means invalid arguments or an unverified receipt; child failures retain their status.
 set -eu
 
@@ -30,6 +32,125 @@ shell_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
+publish_phase() {
+  phase_file=$(mktemp "$1/phase.XXXXXXXX")
+  printf '%s\n' "$2" > "$phase_file"
+  mv "$phase_file" "$1/phase.txt"
+}
+
+validate_receipt() {
+  queue_valid=0
+  if IFS= read -r receipt < "$1"; then
+    message_id=${receipt#'Queued message '}
+    message_id=${message_id%" for thread $2."}
+    if is_uuid "$message_id"; then
+      printf 'Queued message %s for thread %s.\n' "$message_id" "$2" > "$3"
+      if cmp -s "$3" "$1"; then
+        queue_valid=1
+      fi
+    fi
+  fi
+}
+
+# Serialize claim replacement with completion, including nested ack calls.
+case "${1:-}" in
+  begin) lock_dir=${2:-} ;;
+  resume|finish) lock_dir=${2:-}; lock_dir=${lock_dir%/runs/*} ;;
+  ack) lock_dir=${3:-}; lock_dir=${lock_dir%/runs/*} ;;
+  *) lock_dir= ;;
+esac
+if [ -n "$lock_dir" ] && [ -f "$lock_dir/current-run.txt" ] && [ -z "${CLODBALL_LOCKED:-}" ]; then
+  exec perl -MFcntl=:flock -e '
+    $^F = 255;
+    open my $fh, ">>", shift or die "open claim lock: $!";
+    flock $fh, LOCK_EX or die "lock claim: $!";
+    $ENV{CLODBALL_LOCKED} = 1;
+    exec @ARGV or die "launch locked command: $!";
+  ' "$lock_dir/claim.lock" "$0" "$@"
+fi
+
+if [ "${1:-}" = begin ] || [ "${1:-}" = resume ]; then
+  [ "$#" -eq 2 ] || die 'supply begin and the state directory or resume and the run directory'
+  set -- "$1" "${2%/}"
+  case "$2" in /*) ;; *) die 'claim path must be absolute' ;; esac
+  no_work() { echo 'No pending check to claim. Do not append or finish.'; exit 0; }
+  if [ "$1" = resume ]; then
+    case "$2" in */runs/run.*) ;; *) die 'resume requires the run directory' ;; esac
+    state=${2%/runs/*}
+    claim=resumed
+  else
+    state=$2
+    claim=snapshot
+  fi
+  IFS= read -r run_dir < "$state/current-run.txt" || die 'cannot resolve pending check'
+  case "$run_dir" in "$state"/runs/run.*) ;; *) die 'invalid current run' ;; esac
+  if [ "$1" = resume ]; then
+    [ "$run_dir" = "$2" ] && [ -s "$run_dir/stall-reminder-requested-at.txt" ] || no_work
+  elif [ -s "$run_dir/started-at.txt" ]; then
+    no_work
+  fi
+  [ ! -e "$run_dir/completion.txt" ] && [ ! -e "$run_dir/resumed" ] || no_work
+  case "$(cat "$run_dir/phase.txt")" in
+    queuing|queued|waiting-for-completion|queue-outcome-uncertain) ;;
+    *) no_work ;;
+  esac
+  [ -s "$run_dir/instructions.txt" ] || no_work
+  IFS= read -r handoff < "$run_dir/handoff.txt" || die 'missing handoff'
+  scripts=$(cd -- "$(dirname -- "$0")" && pwd -P)
+  snapshot=$(mktemp "$run_dir/snapshot.XXXXXXXX")
+  trap 'rm -f "$snapshot"' EXIT
+  if ! perl -e 'alarm 5; exec @ARGV or die $!' "$scripts/clodball-append" --snapshot "$handoff" > "$snapshot"; then
+    cat "$run_dir/instructions.txt" >&2
+    echo "clodball-codex: snapshot failed (5 second limit). Recording failure in $run_dir" >&2
+    CLODBALL_BEGIN_CLAIM="$claim" "$scripts/clodball-codex" ack started "$run_dir"
+    CLODBALL_FINISH_CLAIM=snapshot "$scripts/clodball-codex" ack failed "$run_dir"
+    exit 2
+  fi
+  if ! ln "$snapshot" "$run_dir/$claim" 2>/dev/null; then
+    [ -f "$run_dir/$claim" ] && no_work
+    die 'cannot publish snapshot'
+  fi
+  if [ "$claim" = resumed ]; then
+    echo 'Reconcile earlier replies, open requests and external evidence before resuming. Never repeat completed work. If uncertain, report the ambiguity and ask the user before acting.'
+  elif [ -s "$run_dir/started-at.txt" ]; then
+    rm -f "$run_dir/$claim"
+    no_work
+  fi
+  CLODBALL_BEGIN_CLAIM="$claim" "$scripts/clodball-codex" ack started "$run_dir"
+  cat "$run_dir/instructions.txt"
+  printf 'Snapshot: %s/%s\n' "$run_dir" "$claim"
+  launcher=$(shell_quote "$scripts/clodball-codex")
+  quoted_run=$(shell_quote "$run_dir")
+  printf 'Finish: %s finish %s %s\nFailure: %s finish %s %s failed\nStop or confirmed closure: %s finish %s %s closed\n' \
+    "$launcher" "$quoted_run" "$claim" "$launcher" "$quoted_run" "$claim" "$launcher" "$quoted_run" "$claim"
+  exit 0
+fi
+
+if [ "${1:-}" = finish ]; then
+  [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die 'use the printed finish command'
+  case "$3" in
+    snapshot) [ ! -e "$2/resumed" ] || die 'superseded snapshot' ;;
+    resumed) ;;
+    *) die 'invalid snapshot' ;;
+  esac
+  snapshot=$2/$3
+  [ -f "$snapshot" ] || die 'missing claimed snapshot'
+  export CLODBALL_FINISH_CLAIM="$3"
+  case "${4:-handled}" in
+    failed|closed) exec "$0" ack "$4" "$2" ;;
+    handled) ;;
+    *) die 'invalid finish outcome' ;;
+  esac
+  lines=$(wc -l < "$snapshot")
+  lines=$(printf '%s' "$lines" | tr -d '[:space:]')
+  prefix=$(mktemp "$2/prefix.XXXXXXXX")
+  trap 'rm -f "$prefix"' EXIT
+  if [ "$lines" -gt 0 ]; then head -n "$lines" "$snapshot" > "$prefix"; fi
+  baseline=$(cksum < "$prefix")
+  "$0" ack handled "$2" "$lines" "$baseline"
+  exit 0
+fi
+
 if [ "${1:-}" = ack ]; then
   [ "$#" -ge 3 ] || die 'supply ack, an outcome and an absolute run directory'
   acknowledgement=$2
@@ -43,6 +164,15 @@ if [ "${1:-}" = ack ]; then
   if [ -f "$run_dir/persistent.txt" ]; then
     # A cached command can name a completed run under the same live owner.
     IFS= read -r active_run < "${run_dir%/runs/*}/current-run.txt" || die 'cannot verify current run'
+    if [ "$active_run" != "$run_dir" ] && [ "$acknowledgement" = started ] &&
+       [ -s "$active_run/queue-requested-at.txt" ] && [ ! -s "$active_run/started-at.txt" ]; then
+      : > "$active_run/stale-start"
+    fi
+    if [ "$acknowledgement" = started ] && [ -s "$active_run/callback.txt" ] &&
+       [ -z "${CLODBALL_BEGIN_CLAIM:-}" ]; then
+      if [ ! -s "$active_run/started-at.txt" ]; then : > "$active_run/stale-start"; fi
+      die "stale run or direct start $run_dir. Current run is $active_run. Run the begin command from the callback."
+    fi
     [ "$active_run" = "$run_dir" ] ||
       die "stale run $run_dir. Current run is $active_run. If the original callback names the current run, retry with that path and this check's values. Otherwise inspect the old completion.txt and matching timestamp for prior success. Never transfer progress between runs."
   fi
@@ -51,6 +181,11 @@ if [ "${1:-}" = ack ]; then
   fi
   if [ -f "$run_dir/persistent.txt" ] && [ "$acknowledgement" != started ]; then
     [ -s "$run_dir/started-at.txt" ] || die 'record started before completion'
+    if [ -f "$run_dir/resumed" ] || [ -f "$run_dir/snapshot" ]; then
+      expected=snapshot
+      if [ -f "$run_dir/resumed" ]; then expected=resumed; fi
+      [ "${CLODBALL_FINISH_CLAIM:-}" = "$expected" ] || die 'use the current snapshot finish command'
+    fi
     case "$acknowledgement" in
       handled)
         [ "$#" -eq 5 ] || die 'persistent handled requires cursor and checksum'
@@ -89,11 +224,17 @@ if [ "${1:-}" = ack ]; then
       rm -f "$stamp"
     fi
   fi
+  if [ "$acknowledgement" != started ] && [ -f "$run_dir/persistent.txt" ]; then rm -f "$run_dir/snapshot" "$run_dir/resumed"; fi
   if [ -s "$run_dir/persistent.txt" ] && [ "$acknowledgement" != closed ]; then
     IFS= read -r owner < "$run_dir/persistent.txt"
     # A sandbox may forbid signalling a live process. Only ESRCH proves absence.
     if ! perl -MErrno=ESRCH -e 'exit 1 if !kill(0, $ARGV[0]) && $! == ESRCH' "$owner"; then
-      die "receipt saved in $run_dir but launcher is not running; check for a stop or replacement before resuming"
+      warning="receipt saved in $run_dir but launcher is not running. Check for a stop or replacement before resuming."
+      if [ "$acknowledgement" = started ] && [ -n "${CLODBALL_BEGIN_CLAIM:-}" ]; then
+        echo "clodball-codex: $warning" >&2
+      else
+        die "$warning"
+      fi
     fi
   fi
   exit 0
@@ -102,7 +243,7 @@ fi
 if [ "${1:-}" = --persistent ]; then
   shift
   [ "$#" -eq 4 ] || die 'supply thread, handoff, cursor, and state directory'
-  persistent_thread=$1
+  persistent_thread=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
   persistent_handoff=$2
   persistent_cursor=$3
   persistent_state=$4
@@ -111,6 +252,7 @@ if [ "${1:-}" = --persistent ]; then
   scripts=$(cd -- "$(dirname -- "$0")" && pwd -P)
   child_pid=
   pause_pid=
+  reminder_pid=
   persistent_run=
   repeats=0
   save_checkpoint() {
@@ -129,13 +271,13 @@ if [ "${1:-}" = --persistent ]; then
   # shellcheck disable=SC2329
   stop_persistent() {
     trap '' HUP INT TERM
-    for owned_pid in $child_pid $pause_pid; do
+    for owned_pid in $child_pid $pause_pid $reminder_pid; do
       kill "$owned_pid" 2>/dev/null || :
       wait "$owned_pid" 2>/dev/null || :
     done
     if [ -n "${persistent_run:-}" ] && [ -z "$child_pid" ] &&
        [ "$(cat "$persistent_run/phase.txt")" != queue-outcome-uncertain ]; then
-      printf '%s\n' stopped > "$persistent_run/phase.txt"
+      publish_phase "$persistent_run" stopped
     fi
     exit "$1"
   }
@@ -162,17 +304,53 @@ if [ "${1:-}" = --persistent ]; then
     [ "$persistent_run" != "$previous_run" ] || die 'launch did not create a new run'
     # An unrecognized receipt can still have a live callback. Never resend.
     if [ -s "$persistent_run/queued-at.txt" ]; then
-      printf '%s\n' waiting-for-completion > "$persistent_run/phase.txt"
+      publish_phase "$persistent_run" waiting-for-completion
     elif [ "$(cat "$persistent_run/phase.txt")" != queue-outcome-uncertain ]; then
       exit "$child_status"
     fi
     echo 'clodball-codex: waiting for check completion' >&2
     waited=0
+    reminded=0
+    stalled=0
     while [ ! -s "$persistent_run/completion.txt" ]; do
+      kind=
+      if [ -s "$persistent_run/queued-at.txt" ] && [ "$stalled" = 0 ]; then
+        if [ "$(date +%s)" -ge "$(cat "$persistent_run/stall-deadline")" ]; then
+          stalled=1
+          kind=stall
+          reminder="\$clodBall check: unfinished at the stall limit. Reconcile prior work before resuming.
+Run: $(shell_quote "$scripts/clodball-codex") resume $(shell_quote "$persistent_run")
+If there is no pending check, do nothing."
+        elif [ "$reminded" = 0 ] && [ -f "$persistent_run/stale-start" ] && [ ! -s "$persistent_run/started-at.txt" ]; then
+          reminded=1
+          kind=stale-start
+          reminder=$(cat "$persistent_run/callback.txt") || die "missing callback in $persistent_run"
+        fi
+      fi
+      if [ -n "$kind" ] && [ ! -s "$persistent_run/completion.txt" ]; then
+        echo "clodball-codex: $kind reminder for unfinished check. Queuing once." >&2
+        base=$persistent_run/$kind-reminder
+        date -u +%Y-%m-%dT%H:%M:%SZ > "$base-requested-at.txt"
+        timeout=${CLODBALL_REMINDER_TIMEOUT:-30}
+        case "$timeout" in ''|*[!0-9]*) timeout=30 ;; *[1-9]*) ;; *) timeout=30 ;; esac
+        perl -e 'alarm shift; exec @ARGV or die $!' "$timeout" codex queue --thread "$persistent_thread" --message "$reminder" > "$base.out" 2> "$base.err" &
+        reminder_pid=$!
+        queue_valid=0
+        if wait "$reminder_pid"; then
+          validate_receipt "$base.out" "$persistent_thread" "$base.expected"
+        fi
+        reminder_pid=
+        if [ "$queue_valid" = 1 ]; then
+          date -u +%Y-%m-%dT%H:%M:%SZ > "$base-queued-at.txt"
+        else
+          echo "unconfirmed reminder ($timeout second limit). Inspect $base.out and $base.err. Waiting without retry." >> "$persistent_run/alert.txt"
+          cat "$persistent_run/alert.txt" >&2
+        fi
+      fi
       persistent_pause 1
       waited=$((waited + 1))
       if [ "$waited" -eq 300 ]; then
-        echo 'no completion after 300 seconds of waiting; still waiting without resending' >> "$persistent_run/alert.txt"
+        echo 'no completion after 300 seconds of waiting; waiting for the current check' >> "$persistent_run/alert.txt"
         echo "clodball-codex: missing completion; see $persistent_run/alert.txt" >&2
       fi
     done
@@ -181,7 +359,7 @@ if [ "${1:-}" = --persistent ]; then
     while [ ! -s "$persistent_run/$completion-at.txt" ]; do persistent_pause 1; done
     case "$completion" in
       closed)
-        printf '%s\n' closed > "$persistent_run/phase.txt"
+        publish_phase "$persistent_run" closed
         echo 'clodball-codex: collaboration closed' >&2
         exit 0
         ;;
@@ -200,11 +378,11 @@ if [ "${1:-}" = --persistent ]; then
     esac
     repeats=$((repeats + 1))
     if [ "$repeats" -ge 3 ]; then
-      printf '%s\n' retry-limit > "$persistent_run/phase.txt"
+      publish_phase "$persistent_run" retry-limit
       echo "no progress after $repeats checks at cursor $persistent_cursor; inspect the handoff before restarting" >> "$persistent_run/alert.txt"
       die "no progress after $repeats checks; see $persistent_run/alert.txt"
     fi
-    printf '%s\n' retry-wait > "$persistent_run/phase.txt"
+    publish_phase "$persistent_run" retry-wait
     echo "clodball-codex: $completion without progress; retaining cursor and waiting 30 seconds" >&2
     persistent_pause 30
   done
@@ -244,7 +422,7 @@ state_dir=$run_dir
 : > "$state_dir/queue.out"
 : > "$state_dir/queue.err"
 rm -f "$state_dir/expected-wake.txt" "$state_dir/expected-queue.txt"
-printf '%s\n' invalid-arguments > "$state_dir/phase.txt"
+publish_phase "$state_dir" invalid-arguments
 is_uuid "$thread" || die 'thread must be a UUID'
 thread=$(printf '%s' "$thread" | tr '[:upper:]' '[:lower:]')
 case "$handoff" in /*) ;; *) die 'handoff path must be absolute' ;; esac
@@ -266,9 +444,9 @@ record_healthy_poll() {
 cancel_launcher() {
   trap '' HUP INT TERM
   if [ -s "$state_dir/queue-requested-at.txt" ] && [ ! -s "$state_dir/queued-at.txt" ]; then
-    printf '%s\n' queue-outcome-uncertain > "$state_dir/phase.txt"
+    publish_phase "$state_dir" queue-outcome-uncertain
   else
-    printf '%s\n' stopped > "$state_dir/phase.txt"
+    publish_phase "$state_dir" stopped
   fi
   for owned_pid in $watcher_pid $monitor_pid; do
     kill "$owned_pid" 2>/dev/null || :
@@ -280,7 +458,7 @@ cancel_launcher() {
 trap 'cancel_launcher 129' HUP
 trap 'cancel_launcher 130' INT
 trap 'cancel_launcher 143' TERM
-printf '%s\n' watching > "$state_dir/phase.txt"
+publish_phase "$state_dir" watching
 watcher_status=0
 recovery_status=0
 failure_summary=
@@ -348,7 +526,7 @@ if [ "$recovery_status" -ne 0 ]; then
   fi
   if [ -n "$previous_recovery" ] && [ -r "$previous_recovery/failure-key.txt" ]; then
     if cmp -s "$state_dir/failure-key.txt" "$previous_recovery/failure-key.txt"; then
-      printf '%s\n' recovery-already-queued > "$state_dir/phase.txt"
+      publish_phase "$state_dir" recovery-already-queued
       printf '%s %s; recovery already queued in %s; retaining diagnostics without another notification\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$failure_summary" "$previous_recovery" > "$state_dir/alert.txt"
       printf 'clodball-codex: %s\n' "$(cat "$state_dir/alert.txt")" >&2
@@ -364,7 +542,7 @@ if [ "$recovery_status" -ne 0 ]; then
 else
   rm -f "$launch_dir/recovery-run.txt"
 fi
-printf '%s\n' queuing > "$state_dir/phase.txt"
+publish_phase "$state_dir" queuing
 date -u +%Y-%m-%dT%H:%M:%SZ > "$state_dir/queue-requested-at.txt"
 quoted_launcher=$(shell_quote "$scripts/clodball-codex")
 quoted_run=$(shell_quote "$run_dir")
@@ -392,29 +570,28 @@ After successfully handling the snapshot, save its complete line count as the cu
 Re-arm only after the fault is resolved and the collaboration remains active, using the successfully handled snapshot cursor. If the fault persists, report it and use the documented fallback. A user stop or confirmed closure ends recovery."
 fi
 if [ "$persistent" = 1 ]; then
-  message="\$clodBall check: $check_kind in $handoff
-Use the exact command below, never a cached run path. For a stale run, retry with this callback's path only if it matches the current run. Otherwise retain any snapshot position and open requests, then ignore the superseded callback. If you cannot verify the run, stop and report the error.
-Before reading the snapshot, run: $quoted_launcher ack started $quoted_run
-The saved cursor is $cursor. Handle a locked snapshot. Count complete lines with wc -l. Use cksum < /dev/null for zero lines, otherwise head -n CURSOR SNAPSHOT | cksum. Exclude any unterminated tail.
-Then run: $quoted_launcher ack handled $quoted_run CURSOR 'CRC BYTES'
-Replace CURSOR and CRC BYTES with that snapshot's values. Do not restart the launcher; it resumes automatically.
-If the check fails, run: $quoted_launcher ack failed $quoted_run
-On user stop or confirmed closure, run: $quoted_launcher ack closed $quoted_run
-If the receipt was saved but the launcher is not running, report the interruption. Check for a user stop, closure, expired window or replacement. If none applies, finish the pending check before restarting per the resume procedure. Never override a stop."
+  printf '%s\n' "$handoff" > "$run_dir/handoff.txt"
+  instructions="$check_kind. The saved cursor is $cursor. Handle the complete lines in the snapshot. Use the printed Finish command on success."
   if [ "$prior_repeats" = 2 ]; then
-    message="$message
+    instructions="$instructions
 Two checks made no progress. If this check fails or returns the same position again, report the retry limit to the user. The launcher will stop to prevent duplicate checks."
   fi
   case "$check_kind" in
-    'handoff changed before line '*) message="$message
+    'handoff changed before line '*) instructions="$instructions
 The handled prefix changed. Reconcile requests from the current kickoff, including earlier entries." ;;
-    'malformed entry at line '*) message="$message
+    'malformed entry at line '*) instructions="$instructions
 Inspect the malformed text at line $malformed_line, preserve its bytes, and reconcile readable requests." ;;
   esac
   if [ "$recovery_status" -ne 0 ]; then
-    message="$message
-Before handling recovery, verify $launch_dir/recovery-run.txt still names $run_dir. If superseded, ignore this stale callback without publishing progress or stopping any launcher. Report the watcher failure and inspect $run_dir/wake.out and $run_dir/wake.err. Correct the fault before acknowledging handled. If the fault persists, report it and acknowledge failed; an unchanged fault suppresses another recovery and stops the launcher. Reconcile from the current kickoff if the snapshot is shorter than cursor $cursor."
+    instructions="$instructions
+Before handling recovery, verify $launch_dir/recovery-run.txt still names $run_dir. If superseded, ignore this stale callback without publishing progress or stopping any launcher. Report the watcher failure and inspect $run_dir/wake.out and $run_dir/wake.err. Correct the fault before using Finish. If the fault persists, report it and use Failure. an unchanged fault suppresses another recovery and stops the launcher. Reconcile from the current kickoff if the snapshot is shorter than cursor $cursor."
   fi
+  printf '%s\n' "$instructions" > "$run_dir/instructions.txt"
+  message="\$clodBall check: $check_kind in $handoff
+Run: $quoted_launcher begin $(shell_quote "$launch_dir")
+If there is no pending check, stop here. Otherwise follow the returned instructions. Do not restart the launcher.
+If the owner exited, check for a stop or replacement. Otherwise finish the pending check before restarting."
+  printf '%s\n' "$message" > "$run_dir/callback.txt"
 fi
 if [ "$recovery_status" -ne 0 ]; then
   printf '%s\n' "$run_dir" > "$launch_dir/recovery-run.txt"
@@ -425,7 +602,7 @@ if wait "$monitor_pid"; then
   :
 else
   result=$?
-  printf '%s\n' queue-failed > "$state_dir/phase.txt"
+  publish_phase "$state_dir" queue-failed
   if [ "$recovery_status" -ne 0 ]; then
     if [ -n "$previous_recovery" ]; then
       printf '%s\n' "$previous_recovery" > "$launch_dir/recovery-run.txt"
@@ -439,25 +616,23 @@ else
   exit "$result"
 fi
 monitor_pid=
-queue_valid=0
-if IFS= read -r receipt < "$state_dir/queue.out"; then
-  message_id=${receipt#'Queued message '}
-  message_id=${message_id%" for thread $thread."}
-  if is_uuid "$message_id"; then
-    printf 'Queued message %s for thread %s.\n' "$message_id" "$thread" > "$state_dir/expected-queue.txt"
-    if cmp -s "$state_dir/expected-queue.txt" "$state_dir/queue.out"; then
-      queue_valid=1
-    fi
-  fi
-fi
+validate_receipt "$state_dir/queue.out" "$thread" "$state_dir/expected-queue.txt"
 if [ "$queue_valid" -ne 1 ]; then
-  printf '%s\n' queue-outcome-uncertain > "$state_dir/phase.txt"
+  publish_phase "$state_dir" queue-outcome-uncertain
   echo "clodball-codex: queue confirmation is uncertain; inspect $state_dir/queue.out before retrying" >&2
   exit 2
 fi
-printf '%s\n' queued > "$state_dir/phase.txt"
+publish_phase "$state_dir" queued
 date -u +%Y-%m-%dT%H:%M:%SZ > "$state_dir/queued-at.txt"
-deadline=$(($(date +%s) + ack_timeout))
+now=$(date +%s)
+deadline=$((now + ack_timeout))
+if [ "$persistent" = 1 ]; then
+  minutes=${CLODBALL_STALL_MINUTES:-25}
+  case "$minutes" in ''|*[!0-9]*) minutes=25 ;; esac
+  limit=$(awk -v m="$minutes" 'BEGIN { printf "%.0f", (m > 0 ? m : 25) * 60 }')
+  printf '%s\n' "$((now + limit))" > "$run_dir/stall-deadline"
+  if [ "$limit" -lt "$ack_timeout" ]; then ack_timeout=$limit; deadline=$((now + limit)); fi
+fi
 while [ ! -s "$state_dir/started-at.txt" ]; do
   remaining=$((deadline - $(date +%s)))
   if [ "$remaining" -le 0 ]; then

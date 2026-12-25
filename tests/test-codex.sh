@@ -768,15 +768,13 @@ if [ -s "$CODEX_TEST_CASE/previous" ]; then
   done
 fi
 printf '%s\n' "$run" > "$CODEX_TEST_CASE/previous"
-"$CODEX_TEST_LAUNCHER" ack started "$run"
+"$CODEX_TEST_LAUNCHER" begin "$CODEX_TEST_STATE" > "$CODEX_TEST_CASE/claim"
 if [ "$(wc -l < "$CODEX_TEST_CASE/calls" | tr -d '[:space:]')" -eq 1 ]; then
   cp "$CODEX_TEST_HANDOFF" "$CODEX_TEST_CASE/snapshot"
-  n=$(wc -l < "$CODEX_TEST_CASE/snapshot" | tr -d '[:space:]')
-  b=$(cksum < "$CODEX_TEST_CASE/snapshot")
   printf '\n## agy → cx: appended during handling — 2000-01-01T00:00:02Z\n\nBall: cx\n' >> "$CODEX_TEST_HANDOFF"
-  "$CODEX_TEST_LAUNCHER" ack handled "$run" "$n" "$b"
+  sh -c "$(sed -n 's/^Finish: //p' "$CODEX_TEST_CASE/claim")"
 else
-  "$CODEX_TEST_LAUNCHER" ack closed "$run"
+  sh -c "$(sed -n 's/^Stop or confirmed closure: //p' "$CODEX_TEST_CASE/claim")"
 fi
 printf 'Queued message %s for thread %s.\n' "$CODEX_TEST_MESSAGE_ID" "$CODEX_TEST_THREAD"
 SH
@@ -802,10 +800,263 @@ SH
   [ "$(find "$state_dir/runs" -type d -name 'run.*' | wc -l | tr -d '[:space:]')" -eq 2 ] || fail 'persistent launch reused a run'
   grep -Fq 'Do not restart' "$case_dir/args" || fail 'persistent callback asks for manual restart'
   n=$(wc -l < "$case_dir/snapshot" | tr -d '[:space:]')
-  grep -Fq "The saved cursor is $n." "$case_dir/args" || fail 'second callback reused initial cursor'
+  grep -Fq "The saved cursor is $n." "$(cat "$state_dir/current-run.txt")/instructions.txt" || fail 'second callback reused initial cursor'
   printf '%s\n%s\n' "$n" "$(cksum < "$case_dir/snapshot")" > "$case_dir/expected"
   cmp "$case_dir/expected" "$state_dir/checkpoint.txt" || fail 'wrong snapshot checkpoint'
   echo 'ok: one persistent launcher handles two real wakes, preserves an append during handling, and stops on closure'
+}
+
+claim_errors() {
+  fixture claim-errors
+  ready
+  run_launcher
+  run=$(cat "$state_dir/current-run.txt")
+  echo 'watcher failed. Report diagnostics.' > "$run/instructions.txt"
+  printf '%s\n' "$handoff" > "$run/handoff.txt"
+  echo 99999999 > "$run/persistent.txt"
+  echo queued > "$run/phase.txt"
+  if "$launcher" resume "$state_dir" > "$case_dir/msg" 2>&1; then fail 'resume accepted the state directory'; fi
+  for command in begin resume finish ack; do
+    if sh -u "$launcher" "$command" > "$case_dir/msg" 2>&1; then fail 'missing argument accepted'; fi
+    grep -q '^clodball-codex:' "$case_dir/msg" || fail "missing $command usage diagnostic"
+  done
+  "$launcher" begin "$state_dir" > "$case_dir/msg" 2> "$case_dir/warn" || fail 'dead owner hid snapshot instructions'
+  grep -q 'launcher is not running' "$case_dir/warn" || fail 'dead owner not reported'
+  grep -q '^Finish: ' "$case_dir/msg" || fail 'missing finish after interruption'
+  echo requested > "$run/stall-reminder-requested-at.txt"
+  "$launcher" resume "$run/" > "$case_dir/msg" 2> "$case_dir/warn" || fail 'dead owner hid resume'
+  grep -q '^Finish: ' "$case_dir/msg" || fail 'missing resumed finish'
+  echo 'ok: dead owner preserves both claim instructions and invalid arguments fail clearly'
+}
+
+snapshot_failure() {
+  fixture snapshot-failure
+  ready
+  run_launcher
+  run=$(cat "$state_dir/current-run.txt")
+  echo 'watcher failed. Report diagnostics.' > "$run/instructions.txt"
+  printf '%s\n' "$handoff" > "$run/handoff.txt"
+  echo "$$" > "$run/persistent.txt"
+  rm "$handoff"
+  if "$launcher" begin "$state_dir" > "$case_dir/msg" 2>&1; then fail 'missing snapshot succeeded'; fi
+  grep -q 'Report diagnostics' "$case_dir/msg" || fail 'missing snapshot hid recovery instructions'
+  [ "$(cat "$run/completion.txt")" = failed ] || fail 'failed snapshot stranded the check'
+  [ -s "$run/failed-at.txt" ] || fail 'failed snapshot missing timestamp'
+  echo 'ok: unreadable snapshot reports recovery and releases the owner without advancing'
+}
+
+persistent_reminder_stop() {
+  fixture "persistent-reminder-${1:-stop}"
+  if [ "${1:-}" = hung ]; then export CLODBALL_REMINDER_TIMEOUT=2; fi
+  ready
+  rm "$case_dir/bin/sleep"
+  cat > "$case_dir/bin/codex" <<'SH'
+#!/bin/sh
+set -eu
+run=$(cat "$CODEX_TEST_STATE/current-run.txt")
+if [ ! -f "$run/stale-start" ]; then
+  : > "$run/stale-start"
+  printf 'Queued message %s for thread %s.\n' "$CODEX_TEST_MESSAGE_ID" "$CODEX_TEST_THREAD"
+else
+  echo "$$" > "$CODEX_TEST_CASE/sending"
+  exec /bin/sleep 60
+fi
+SH
+  PATH="$case_dir/bin:$PATH" "$launcher" --persistent "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  background_pids=$!
+  attempt=0
+  while [ ! -s "$case_dir/sending" ]; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 150 ] || fail 'reminder never started'
+    sleep 0.1
+  done
+  if [ "${1:-}" = hung ]; then
+    "$launcher" begin "$state_dir" > "$case_dir/claim"
+    sh -c "$(sed -n 's/^Stop or confirmed closure: //p' "$case_dir/claim")"
+    attempt=0
+    while kill -0 "$background_pids" 2>/dev/null; do
+      attempt=$((attempt + 1))
+      [ "$attempt" -lt 90 ] || fail 'hung reminder blocked closure'
+      sleep 0.1
+    done
+    wait "$background_pids" || fail 'hung reminder prevented successful closure'
+    background_pids=
+    grep -q 'unconfirmed reminder' "$case_dir/stderr" || fail 'missing reminder failure warning'
+    unset CLODBALL_REMINDER_TIMEOUT
+    echo 'ok: a stuck reminder cannot block a completed check'
+    return
+  fi
+  kill -TERM "$background_pids"
+  wait "$background_pids" || :
+  background_pids=
+  if kill -0 "$(cat "$case_dir/sending")" 2>/dev/null; then fail 'reminder survived stop'; fi
+  [ "$(cat "$state_dir/phase.txt")" = stopped ] || fail 'stopped reminder left a claimable run'
+  "$launcher" begin "$state_dir" | grep -q '^No pending check' || fail 'late claim after stop'
+  echo 'ok: stop cancels an in-flight reminder and refuses a late claim'
+}
+
+persistent_interrupted() {
+  fixture persistent-interrupted
+  ready
+  export CODEX_TEST_HANDOFF="$handoff" CLODBALL_STALL_MINUTES=1
+  cat > "$case_dir/bin/sleep" <<'SH'
+#!/bin/sh
+exec /bin/sleep 0.02
+SH
+  cat > "$case_dir/bin/date" <<'SH'
+#!/bin/sh
+if [ "$1" = +%s ]; then
+  n=$(cat "$CODEX_TEST_CASE/time" 2>/dev/null || echo 0)
+  echo "$((n+20))" > "$CODEX_TEST_CASE/time"
+  echo "$n"
+else
+  exec /bin/date "$@"
+fi
+SH
+  chmod +x "$case_dir/bin/date"
+  cat > "$case_dir/bin/codex" <<'SH'
+#!/bin/sh
+set -eu
+cd "$CODEX_TEST_CASE"
+echo call >> calls
+cmd=$(printf '%s\n' "$5" | sed -n 's/^Run: //p')
+[ -n "$cmd" ]
+case "$(wc -l < calls | tr -d ' ')" in
+  1)
+    sh -c "$cmd" > first
+    printf '\n## cx → claude: partial reply — 2000-01-01T00:00:05Z\n\nAsk: none\nBall: claude\n' >> "$CODEX_TEST_HANDOFF"
+    ;;
+  2)
+    [ "$(cat time)" -ge 60 ]
+    sh -c "$cmd" > resumed
+    grep -qi 'reconcile' resumed
+    grep -q 'partial reply' "$(sed -n 's/^Snapshot: //p' resumed)"
+    if sh -c "$(sed -n 's/^Finish: //p' first)" 2> stale; then exit 3; fi
+    if sh -c "$(sed -n 's/^Failure: //p' first)" 2> stale; then echo "accepted superseded failure" >&2; exit 3; fi
+    run=$(cat "$CODEX_TEST_STATE/current-run.txt")
+    if "$CODEX_TEST_LAUNCHER" ack handled "$run" 0 '1 0' 2> bypass; then
+      echo 'legacy acknowledgement bypassed the resumed snapshot' >&2
+      exit 3
+    fi
+    sh -c "$cmd" | grep -q '^No pending check'
+    printf '%s\n' "$cmd" > replay
+    sh -c "$(sed -n 's/^Finish: //p' resumed)"
+    printf '\n## agy → cx: after resume — 2000-01-01T00:00:06Z\n\nBall: cx\n' >> "$CODEX_TEST_HANDOFF"
+    ;;
+  3)
+    sh -c "$(cat replay)" | grep -q '^No pending check'
+    sh -c "$cmd" > last
+    sh -c "$(sed -n 's/^Stop or confirmed closure: //p' last)"
+    ;;
+  *) exit 4 ;;
+esac
+printf 'Queued message %s for thread %s.\n' "$CODEX_TEST_MESSAGE_ID" "$CODEX_TEST_THREAD"
+SH
+  PATH="$case_dir/bin:$PATH" "$launcher" --persistent "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  background_pids=$!
+  attempt=0
+  while kill -0 "$background_pids" 2>/dev/null; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 200 ] || fail "interrupted check did not resume: $(cat "$case_dir/stderr")"
+    sleep 0.1
+  done
+  wait "$background_pids" || fail "interrupted launcher failed: $(cat "$case_dir/stderr")"
+  background_pids=
+  unset CLODBALL_STALL_MINUTES
+  [ "$(cat "$state_dir/phase.txt")" = closed ] || fail 'recovery lost the next entry'
+  [ "$(wc -l < "$case_dir/calls")" -eq 3 ] || fail 'unexpected reminder count'
+  echo 'ok: stall reminder takes a fresh snapshot and rejects previous completion and delayed replay'
+}
+
+persistent_abandoned() {
+  fixture persistent-abandoned
+  ready
+  rm "$case_dir/bin/sleep"
+  export CLODBALL_ACK_TIMEOUT=1 CODEX_TEST_HANDOFF="$handoff"
+  export CLODBALL_BASELINE
+  CLODBALL_BASELINE=$(head -n "$cursor" "$handoff" | cksum)
+  cat > "$case_dir/bin/codex" <<'SH'
+#!/bin/sh
+set -eu
+[ "$1" = queue ] && [ "$2" = --thread ] && [ "$3" = "$CODEX_TEST_THREAD" ]
+printf 'call\n' >> "$CODEX_TEST_CASE/calls"
+count=$(wc -l < "$CODEX_TEST_CASE/calls" | tr -d '[:space:]')
+run=$(cat "$CODEX_TEST_STATE/current-run.txt")
+printf '%s\n' "$run" > "$CODEX_TEST_CASE/run-$count"
+case "$count" in
+  1)
+    "$CODEX_TEST_LAUNCHER" begin "$CODEX_TEST_STATE" > "$CODEX_TEST_CASE/claim.tmp"
+    sh -c "$(sed -n 's/^Finish: //p' "$CODEX_TEST_CASE/claim.tmp")"
+    printf '\n## claude → cx: next review — 2000-01-01T00:00:02Z\n\nBall: cx\n' >> "$CODEX_TEST_HANDOFF"
+    ;;
+  2)
+    printf "%s\n" "$5" > "$CODEX_TEST_CASE/prompt"
+    previous=$(cat "$CODEX_TEST_CASE/run-1")
+    if "$CODEX_TEST_LAUNCHER" ack started "$previous" 2> "$CODEX_TEST_CASE/stale.err"; then
+      echo 'obsolete start was accepted' >&2
+      exit 2
+    fi
+    if "$CODEX_TEST_LAUNCHER" ack started "$run" 2> "$CODEX_TEST_CASE/direct.err"; then
+      echo "current path bypassed begin" >&2
+      exit 2
+    fi
+    grep -q 'begin' "$CODEX_TEST_CASE/direct.err"
+    cp "$CODEX_TEST_STATE/checkpoint.txt" "$CODEX_TEST_CASE/before-recovery"
+    # The thread ends this turn without starting or handling the current run.
+    ;;
+  3)
+    [ -n "$5" ]
+    printf "%s\n" "$5" | cmp - "$CODEX_TEST_CASE/prompt"
+    [ "$run" = "$(cat "$CODEX_TEST_CASE/run-2")" ]
+    [ ! -e "$run/started-at.txt" ] && [ ! -e "$run/completion.txt" ]
+    cmp "$CODEX_TEST_STATE/checkpoint.txt" "$CODEX_TEST_CASE/before-recovery"
+    begin=$(printf '%s\n' "$5" | sed -n 's/^Run: //p')
+    [ -n "$begin" ] || { echo "missing begin command" >&2; exit 2; }
+    sh -c "$begin" > "$CODEX_TEST_CASE/claim"
+    cmp "$run/snapshot" "$CODEX_TEST_HANDOFF"
+    cp "$run/snapshot" "$CODEX_TEST_CASE/recovered-snapshot"
+    sh -c "$begin" | grep -q '^No pending check'
+    finish=$(sed -n 's/^Finish: //p' "$CODEX_TEST_CASE/claim")
+    [ -n "$finish" ]
+    printf '\n## agy → cx: arrived during recovery — 2000-01-01T00:00:03Z\n\nBall: cx\n' >> "$CODEX_TEST_HANDOFF"
+    printf 'handled\n' >> "$CODEX_TEST_CASE/recovered-work"
+    sh -c "$finish"
+    [ ! -e "$run/snapshot" ]
+    sh -c "$begin" | grep -q '^No pending check'
+    ;;
+  4)
+    [ "$run" != "$(cat "$CODEX_TEST_CASE/run-2")" ]
+    "$CODEX_TEST_LAUNCHER" begin "$CODEX_TEST_STATE" > "$CODEX_TEST_CASE/last"
+    sh -c "$(sed -n 's/^Stop or confirmed closure: //p' "$CODEX_TEST_CASE/last")"
+    ;;
+  *) echo 'unexpected repeated recovery' >&2; exit 2 ;;
+esac
+printf 'Queued message %s for thread %s.\n' "$CODEX_TEST_MESSAGE_ID" "$CODEX_TEST_THREAD"
+SH
+  PATH="$case_dir/bin:$PATH" "$launcher" --persistent "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  persistent_pid=$!
+  background_pids=$persistent_pid
+  attempt=0
+  while kill -0 "$persistent_pid" 2>/dev/null && [ "$attempt" -lt 200 ]; do
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+  calls=$(wc -l < "$case_dir/calls" | tr -d '[:space:]')
+  grep -Fq 'stale run' "$case_dir/stale.err" || fail 'test did not reject an obsolete start'
+  if kill -0 "$persistent_pid" 2>/dev/null; then
+    fail "abandoned check did not recover after rejected obsolete start (queue calls: $calls; $(cat "$case_dir/stderr"))"
+  fi
+  wait "$persistent_pid" || fail "abandoned check recovery failed: $(cat "$case_dir/stderr")"
+  background_pids=
+  unset CLODBALL_BASELINE
+  [ "$calls" -eq 4 ] || fail 'abandoned check did not receive exactly one recovery callback'
+  [ "$(cat "$case_dir/recovered-work")" = handled ] || fail 'recovery repeated the pending work'
+  [ "$(cat "$state_dir/phase.txt")" = closed ] || fail 'recovery did not resume polling and handle the concurrent entry'
+  [ "$(find "$state_dir/runs" -type d -name 'run.*' | wc -l | tr -d '[:space:]')" -eq 3 ] || fail 'recovery replaced its pending run'
+  printf '%s\n%s\n' "$(wc -l < "$case_dir/recovered-snapshot" | tr -d '[:space:]')" \
+    "$(cksum < "$case_dir/recovered-snapshot")" > "$case_dir/expected-checkpoint"
+  cmp "$case_dir/expected-checkpoint" "$state_dir/checkpoint.txt" || fail 'recovery skipped the concurrent entry'
+  echo 'ok: one recovery callback handles an abandoned check once, retains its run and cursor, and resumes for an entry appended during recovery'
 }
 
 persistent_cancel() {
@@ -855,6 +1106,8 @@ SH
 set -eu
 printf 'call\n' >> "$CODEX_TEST_CASE/calls"
 run=$(cat "$CODEX_TEST_STATE/current-run.txt")
+# Simulate an older child whose callback predates begin.
+rm "$run/callback.txt"
 "$CODEX_TEST_LAUNCHER" ack started "$run"
 if [ "$(wc -l < "$CODEX_TEST_CASE/calls" | tr -d '[:space:]')" -eq 1 ]; then
   "$CODEX_TEST_LAUNCHER" ack failed "$run"
@@ -894,6 +1147,7 @@ persistent_receipt() {
     sleep 0.1
   done
   run_dir=$(cat "$state_dir/current-run.txt")
+  rm "$run_dir/callback.txt" # legacy callback
   "$launcher" ack started "$run_dir"
   printf '#!/bin/sh\nexit 1\n' > "$case_dir/bin/date"
   chmod +x "$case_dir/bin/date"
@@ -928,6 +1182,8 @@ set -eu
 echo call >> "$CODEX_TEST_CASE/calls"
 [ "$(wc -l < "$CODEX_TEST_CASE/calls")" -le 3 ] || exit 4
 run=$(cat "$CODEX_TEST_STATE/current-run.txt")
+# Simulate an older child whose callback predates begin.
+rm "$run/callback.txt"
 "$CODEX_TEST_LAUNCHER" ack started "$run"
 "$CODEX_TEST_LAUNCHER" ack handled "$run" "$(cat "$CODEX_TEST_STATE/cursor.txt")" '1 2'
 printf 'Queued message %s for thread %s.\n' "$CODEX_TEST_MESSAGE_ID" "$CODEX_TEST_THREAD"
@@ -964,6 +1220,7 @@ SH
     sleep 0.1
   done
   run_dir=$(cat "$state_dir/current-run.txt")
+  rm "$run_dir/callback.txt" # legacy callback
   sleep 0.2
   unset CLODBALL_BASELINE
   [ "$(head -n 1 "$state_dir/checkpoint.txt")" = "$cursor" ] || fail "startup left stale checkpoint"
@@ -997,6 +1254,7 @@ persistent_wait() {
     sleep 0.1
   done
   run_dir=$(cat "$state_dir/current-run.txt")
+  rm "$run_dir/callback.txt" # legacy callback
   sleep 1.2
   kill -0 "$persistent_pid" || fail 'persistent launcher exited before a late acknowledgement'
   [ "$(cat "$case_dir/calls")" = call ] || fail 'missing acknowledgement duplicated a callback'
@@ -1077,6 +1335,12 @@ invalid_rearm() {
 
 case "${1:-all}" in
   persistent) persistent ;;
+  claim-errors) claim_errors ;;
+  snapshot-failure) snapshot_failure ;;
+  hung-reminder) persistent_reminder_stop hung ;;
+  persistent-reminder-stop) persistent_reminder_stop ;;
+  persistent-interrupted) persistent_interrupted ;;
+  persistent-abandoned) persistent_abandoned ;;
   persistent-cancel) persistent_cancel ;;
   persistent-failed) persistent_failed ;;
   persistent-receipt) persistent_receipt ;;
@@ -1108,6 +1372,6 @@ case "${1:-all}" in
   uppercase-thread) uppercase_thread ;;
   unexpected-poll) unexpected_poll ;;
   invalid-rearm) invalid_rearm ;;
-  all) persistent_repeat; persistent_uncertain; persistent; persistent_cancel; persistent_failed; persistent_receipt; persistent_wait; success; live_update; stall_wake; watcher_failure; watcher_receipt; rewrite_wake; malformed_wake; diagnostic_receipts; recovery_dedup; recovery_queue; cancellation; unexpected_kill; recovery_health; watchdog_cancellation; queue_failure; queue_receipt; state_reuse; acknowledgements; uncertain_acknowledgements; watchdog; tmux_rearm; invalid_thread; uppercase_thread; unexpected_poll; invalid_rearm ;;
+  all) persistent_reminder_stop hung; claim_errors; snapshot_failure; persistent_reminder_stop; persistent_interrupted; persistent_abandoned; persistent_repeat; persistent_uncertain; persistent; persistent_cancel; persistent_failed; persistent_receipt; persistent_wait; success; live_update; stall_wake; watcher_failure; watcher_receipt; rewrite_wake; malformed_wake; diagnostic_receipts; recovery_dedup; recovery_queue; cancellation; unexpected_kill; recovery_health; watchdog_cancellation; queue_failure; queue_receipt; state_reuse; acknowledgements; uncertain_acknowledgements; watchdog; tmux_rearm; invalid_thread; uppercase_thread; unexpected_poll; invalid_rearm ;;
   *) fail "unknown test: $1" ;;
 esac

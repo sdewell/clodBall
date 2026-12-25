@@ -95,8 +95,8 @@ Re: <timestamp of the entry this answers>
 
 ## The check
 
-1. Use the locked snapshot command below and record its complete line count with
-   `wc -l`. Read every entry after your cursor, which is the line count of
+1. Use the snapshot from Codex `begin` when supplied. Otherwise take the locked snapshot below.
+   Read every entry after your cursor, which is the line count of
    the snapshot you handled last. Start at the header of an entry that
    crosses the cursor. With no cursor, read from the current kickoff, or
    from line 1 if there is none.
@@ -109,9 +109,9 @@ Re: <timestamp of the entry this answers>
 4. If the work will outlast one interval, first append a one-line
    acknowledgement (`Done: started <title>`, `Ask: none`, `Ball:` you).
 5. If nothing is new for you, say "no change" and append nothing.
-6. Keep the snapshot's line count and cksum baseline with your open requests,
-   and remove the snapshot. Re-arm with both. Codex instead passes both to
-   `ack handled` ([Codex procedure](references/codex.md)). Counting the live
+6. Keep your open requests. For a Codex callback use the printed [Finish command](references/codex.md).
+   Otherwise save the snapshot line count and checksum, remove the snapshot
+   and re-arm with both. Counting the live
    file after you reply can skip entries appended during your check.
 
 ## Direction and disagreement

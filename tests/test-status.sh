@@ -217,6 +217,43 @@ uncertain() {
   echo 'ok: an uncertain queue outcome points at queue.out'
 }
 
+recovery_receipts() {
+  fixture recovery-receipts
+  run_dir="$state_dir/runs/run.recovery"
+  mkdir -p "$run_dir"
+  printf '%s\n' "$run_dir" > "$state_dir/current-run.txt"
+  printf '%s\n' "$run_dir" > "$run_dir/run-path.txt"
+  printf 'waiting-for-completion\n' > "$run_dir/phase.txt"
+  run_status "$handoff" "$state_dir"
+  has '  rejected stale start: not recorded'
+  has '  stale start reminder requested: not recorded'
+  has '  stale start reminder queued: not recorded'
+  has '  stall reminder requested: not recorded'
+  has '  stall reminder queued: not recorded'
+  has '  claimed snapshot: none'
+  : > "$run_dir/stale-start"
+  printf '2026-03-01T12:05:00Z\n' > "$run_dir/stale-start-reminder-requested-at.txt"
+  printf '2026-03-01T12:05:01Z\n' > "$run_dir/stale-start-reminder-queued-at.txt"
+  printf '2026-03-01T12:25:00Z\n' > "$run_dir/stall-reminder-requested-at.txt"
+  printf '2026-03-01T12:25:01Z\n' > "$run_dir/stall-reminder-queued-at.txt"
+  cp "$handoff" "$run_dir/snapshot"
+  run_status "$handoff" "$state_dir"
+  has '  rejected stale start: recorded'
+  has '  stale start reminder requested: 2026-03-01T12:05:00Z'
+  has '  stale start reminder queued: 2026-03-01T12:05:01Z'
+  has '  stall reminder requested: 2026-03-01T12:25:00Z'
+  has '  stall reminder queued: 2026-03-01T12:25:01Z'
+  has "  claimed snapshot: $run_dir/snapshot"
+  cp "$handoff" "$run_dir/resumed"
+  find "$case_dir/world" -type f -exec cksum {} + | sort > "$case_dir/before"
+  run_status "$handoff" "$run_dir"
+  has "  claimed snapshot: $run_dir/resumed"
+  find "$case_dir/world" -type f -exec cksum {} + | sort > "$case_dir/after"
+  cmp -s "$case_dir/before" "$case_dir/after" || fail 'recovery status changed state'
+  [ ! -e "$marker" ] || fail 'recovery status called codex'
+  echo 'ok: recovery reminders and the latest snapshot claim are visible without writes or queueing'
+}
+
 acknowledgements() {
   fixture acknowledgements
   run_dir="$state_dir/runs/run.first"
@@ -477,6 +514,7 @@ case "${1:-all}" in
   ps-failed) ps_failed ;;
   queued) queued ;;
   uncertain) uncertain ;;
+  recovery-receipts) recovery_receipts ;;
   acknowledgements) acknowledgements ;;
   alerts) alerts ;;
   watcher-recovery) watcher_recovery ;;
@@ -489,6 +527,6 @@ case "${1:-all}" in
   malformed-bytes) malformed_bytes ;;
   read-only) read_only ;;
   bad-args) bad_args ;;
-  all) persistent_phases; persistent_checkpoint; persistent_receipts; persistent_owner; live; duplicate; stale; live_launcher; ps_failed; queued; uncertain; acknowledgements; alerts; watcher_recovery; missing_evidence; skill_installs; requests; kickoff_owners; multi_ask; same_stamp; malformed_bytes; read_only; bad_args ;;
+  all) persistent_phases; persistent_checkpoint; persistent_receipts; persistent_owner; live; duplicate; stale; live_launcher; ps_failed; queued; uncertain; recovery_receipts; acknowledgements; alerts; watcher_recovery; missing_evidence; skill_installs; requests; kickoff_owners; multi_ask; same_stamp; malformed_bytes; read_only; bad_args ;;
   *) fail "unknown test: $1" ;;
 esac

@@ -36,55 +36,32 @@ polls every 30 seconds by default. A queued check waits for an idle thread.
 
 ## Handle a callback
 
-Use the exact launcher and run directory from this callback for every
-acknowledgement. Never reuse a saved command from a previous check.
-For a stale run, compare the path quoted in the original callback with
-`$state_dir/current-run.txt`, two levels above the run directory. If they
-match, retry with the quoted path and this check's values. Otherwise
-keep any snapshot position and open requests for reconciliation. Check
-the old completion and timestamp for prior success, then ignore the
-superseded callback. Never transfer progress between runs.
+Run the printed `begin` or `resume` command. It selects the pending run, takes a
+locked snapshot and records the start. If it reports no pending check,
+append nothing and stop this check. An ordinary manual check without a
+launcher message takes its own snapshot and leaves launcher state alone.
 
-1. Run the callback's `ack started` command before taking the snapshot.
-2. Handle the locked snapshot and save its complete line count and checksum
-   with your open requests. For a rewrite, reconcile from the current kickoff.
-   For a malformed entry, inspect the reported line and continue through
-   the remaining entries. Follow the [recovery procedure](stall-and-recovery.md).
-   Use only complete lines. Exclude any unterminated tail.
+Read the snapshot at the printed path from the returned cursor. Follow
+the returned wake instructions, including any recovery steps. Keep your
+open requests. Use one command from the same result.
 
-   ```sh
-   last_read_line=$(wc -l < "$snapshot" | tr -d '[:space:]')
-   baseline=$(if [ "$last_read_line" -eq 0 ]; then cksum < /dev/null; else head -n "$last_read_line" "$snapshot" | cksum; fi) || exit 1
-   ```
+- **Finish** after handling the snapshot. The helper counts complete lines,
+  computes their checksum, records progress and removes the snapshot. The
+  launcher resumes automatically. A later append stays unread.
+- **Failure** if the check fails. Report the cause. The launcher retries a
+  failure or unchanged position after 30 seconds. Three consecutive checks
+  without progress stop it at `retry-limit`.
+- **Stop** for a user stop, confirmed closure or expired window. Verify exit
+  and report the stop. Outside a callback stop only the verified owned window.
 
-3. Choose one outcome. For success while collaboration continues, run
-
-   ```sh
-   "$skill_dir/scripts/clodball-codex" ack handled "$run_dir" "$last_read_line" "$baseline"
-   ```
-
-   Use the saved values even if another entry arrived during the check.
-   The launcher starts the next watcher automatically. Do not respawn the
-   window or start another launcher.
-
-   For a failed check, report the failure and run
-   `"$skill_dir/scripts/clodball-codex" ack failed "$run_dir"`.
-   The launcher waits 30 seconds before retrying a failure or an unchanged
-   position. After three consecutive checks without progress it records
-   `retry-limit` and exits. Report the interruption, inspect the last
-   snapshot and correct the cause before resuming.
-
-   For a user stop, confirmed closure or expired window during a callback,
-   run `"$skill_dir/scripts/clodball-codex" ack closed "$run_dir"`.
-   Verify the launcher exited. For a stop outside a callback, stop only the
-   verified owned window and confirm it exited. Report the stop.
-
-If the launcher saved the receipt but exited, follow the resume procedure
-below. For other errors, report the failure. Stop if you cannot verify
-the run. Retry only after correcting the problem on the current run. A decision
-in `completion.txt` takes effect only with its matching timestamp file
-(`handled-at.txt`, `failed-at.txt` or `closed-at.txt`). A conflicting
-decision cannot replace it.
+Never substitute another run in a completion command. On an error inspect
+`current-run.txt` and the original run's `completion.txt` and matching
+timestamp. Keep open requests and any snapshot until you reconcile them.
+If the launcher exited, check for a stop or replacement before using the
+printed commands. Follow the resume procedure below. A failed snapshot
+reports the wake instructions and records a failed check. Snapshot reads have a
+five-second limit. Reminder submissions allow 30 seconds by default. Set
+`CLODBALL_REMINDER_TIMEOUT` in seconds to change the submission limit.
 
 ## Resume after interruption
 
@@ -112,11 +89,23 @@ If the launcher cannot run, an available Codex scheduler can call
 
 Read `current-run.txt` in the state directory. Inspect the named run with
 `scripts/clodball-status`. A queue receipt records acceptance. The run
-records separate start and handled acknowledgements. After five minutes
+records separate start and handled acknowledgements. Status shows the
+claimed snapshot and when each reminder was requested and accepted. After five minutes
 without a start, the launcher writes `alert.txt` and warns once. Set
 `CLODBALL_ACK_TIMEOUT` in seconds to change that interval. A busy thread
-can exceed it. The launcher waits for completion without resending.
-After five minutes waiting for completion it records a warning and keeps
-waiting. For `queue-outcome-uncertain`, inspect the run's queue output.
+can exceed it. After that deadline, a rejected start for an older run
+allows one reminder while the current check remains unstarted.
+
+At `CLODBALL_STALL_MINUTES` (default 25 minutes from queue acceptance),
+an unfinished check gets one final reminder, even if it started. A busy
+thread may receive an extra turn. The printed `resume` command takes a
+fresh snapshot from the last committed position and supersedes the old
+completion commands. Reconcile replies and verify external actions before
+continuing. If the evidence is ambiguous, ask the user before repeating
+anything. A delayed resume for a completed or replaced run does nothing.
+After that reminder the launcher waits for completion. Inspect the run
+and check manually if the resumed turn also stops.
+
+For `queue-outcome-uncertain`, inspect the run's queue output.
 A live owner can still receive the callback. Never resend an uncertain
 check without first ruling out delivery.

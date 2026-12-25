@@ -169,9 +169,13 @@ window. The launcher keeps the window open between checks, so normal
 updates need no further tmux approval. A failed watcher queues a recovery check with the exit status
 and diagnostic path. A normal wake queues one check. The launcher monitors for a
 start acknowledgement for up to five minutes. A missing acknowledgement
-leaves a warning; it never resends. Each launch preserves its receipts,
+leaves a warning. If the launcher also rejected a start for an older run,
+it queues one reminder for the pending check. At the stall limit (25 minutes
+by default), an unfinished check gets one final reminder to reconcile prior
+work from a fresh snapshot. Each launch preserves its receipts,
 including separate `started` and `handled` acknowledgements from the check.
-Each completed check returns its snapshot's line count and checksum. The
+The printed `begin` command takes a locked snapshot. The printed `finish`
+command returns its complete line count and checksum. The
 launcher resumes from that position, including any entries that arrived
 during the check. The older four-argument command still runs once. See
 [the Codex procedure](skills/clodBall/references/codex.md) for upgrades

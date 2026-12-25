@@ -163,7 +163,9 @@ entries=
     fi
     if [ -r "$run/run-path.txt" ]; then
       echo "  run: $run"
-      for field in queued-at started-at handled-at failed-at closed-at watcher-status; do
+      for field in queued-at started-at handled-at failed-at closed-at watcher-status \
+        stale-start-reminder-requested-at stale-start-reminder-queued-at \
+        stall-reminder-requested-at stall-reminder-queued-at; do
         value=
         [ -r "$run/$field.txt" ] && { IFS= read -r value < "$run/$field.txt" || :; }
         case "$field" in
@@ -173,9 +175,25 @@ entries=
           failed-at) label='failed acknowledgement' ;;
           closed-at) label='closed acknowledgement' ;;
           watcher-status) label='watcher exit' ;;
+          stale-start-reminder-requested-at) label='stale start reminder requested' ;;
+          stale-start-reminder-queued-at) label='stale start reminder queued' ;;
+          stall-reminder-requested-at) label='stall reminder requested' ;;
+          stall-reminder-queued-at) label='stall reminder queued' ;;
         esac
         echo "  $label: ${value:-not recorded}"
       done
+      if [ -e "$run/stale-start" ]; then
+        echo '  rejected stale start: recorded'
+      else
+        echo '  rejected stale start: not recorded'
+      fi
+      claimed=none
+      if [ -f "$run/resumed" ]; then
+        claimed=$run/resumed
+      elif [ -f "$run/snapshot" ]; then
+        claimed=$run/snapshot
+      fi
+      echo "  claimed snapshot: $claimed"
       if [ -r "$run/alert.txt" ] && [ -s "$run/alert.txt" ]; then
         awk '{ print "  alert: " $0 }' "$run/alert.txt"
       else
