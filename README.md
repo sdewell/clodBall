@@ -174,7 +174,9 @@ it queues one reminder for the pending check. At the stall limit (25 minutes
 by default), an unfinished check gets one final reminder to reconcile prior
 work from a fresh snapshot. Each launch preserves its receipts,
 including separate `started` and `handled` acknowledgements from the check.
-The printed `begin` command takes a locked snapshot. The printed `finish`
+The printed `begin` command takes a locked snapshot. After an interruption,
+repeat it to retrieve the unfinished check. Verify prior replies and
+external actions before continuing. The printed `finish`
 command returns its complete line count and checksum. The
 launcher resumes from that position, including any entries that arrived
 during the check. The older four-argument command still runs once. See

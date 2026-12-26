@@ -9,7 +9,15 @@ A manual `$clodBall check` starts no launcher.
 Resolve the current thread UUID and the absolute handoff and state paths.
 Keep the state directory private, writable from the thread and unique to
 this thread and handoff. Check the recorded window and run before starting
-anything. Keep an existing persistent launcher. For an older four-argument
+anything. Keep an existing persistent launcher unless upgrading it.
+A running launcher keeps its original reminder logic even when new
+callbacks use updated helpers. To upgrade it, finish the current check,
+verify the checkpoint and wait for polling. Stop only the owned window,
+verify exit and inspect the run named by `current-run.txt`. If it contains
+`queue-requested-at.txt`, a callback may have arrived during shutdown.
+Reconcile its receipts, later entries and external actions in one manual
+locked check from the last verified position before restarting. Otherwise
+restart from the verified checkpoint. Preserve open requests in both cases. For an older four-argument
 launcher, finish its pending check with its original acknowledgement commands
 and switch to persistent mode at the next launch. Never overlap launchers.
 
@@ -36,10 +44,20 @@ polls every 30 seconds by default. A queued check waits for an idle thread.
 
 ## Handle a callback
 
-Run the printed `begin` or `resume` command. It selects the pending run, takes a
-locked snapshot and records the start. If it reports no pending check,
-append nothing and stop this check. An ordinary manual check without a
-launcher message takes its own snapshot and leaves launcher state alone.
+Run the printed `begin` or `resume` command. The first claim takes a locked
+snapshot and records the start. After context loss, use
+`clodball-codex begin <state-dir>` for this thread and handoff.
+An **Unfinished check** returns the same snapshot and completion commands,
+including those of a resumed check. Compare it with all later entries,
+including replacements and confirmed closure. Check background jobs and
+verify external actions. Follow the ending rules first. Do only the
+remaining work. Use Finish even if the work was already complete. Never
+count later entries as part of this snapshot.
+
+A **No pending check** result ends only this callback. Append nothing.
+For a manual check in a thread with an unfinished callback, recover it
+with `begin` first. Otherwise take a separate locked snapshot and leave
+launcher state alone.
 
 Read the snapshot at the printed path from the returned cursor. Follow
 the returned wake instructions, including any recovery steps. Keep your
@@ -58,7 +76,9 @@ Never substitute another run in a completion command. On an error inspect
 `current-run.txt` and the original run's `completion.txt` and matching
 timestamp. Keep open requests and any snapshot until you reconcile them.
 If the launcher exited, check for a stop or replacement before using the
-printed commands. Follow the resume procedure below. A failed snapshot
+printed commands. Follow the resume procedure below. If a completion lacks its timestamp, repeating `begin` restores the receipt
+from the saved decision. If a replacement snapshot fails, retry `resume`
+or recover the original with `begin`. A failed initial snapshot
 reports the wake instructions and records a failed check. Snapshot reads have a
 five-second limit. Reminder submissions allow 30 seconds by default. Set
 `CLODBALL_REMINDER_TIMEOUT` in seconds to change the submission limit.

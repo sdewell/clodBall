@@ -86,44 +86,76 @@ if [ "${1:-}" = begin ] || [ "${1:-}" = resume ]; then
   case "$run_dir" in "$state"/runs/run.*) ;; *) die 'invalid current run' ;; esac
   if [ "$1" = resume ]; then
     [ "$run_dir" = "$2" ] && [ -s "$run_dir/stall-reminder-requested-at.txt" ] || no_work
-  elif [ -s "$run_dir/started-at.txt" ]; then
-    no_work
   fi
-  [ ! -e "$run_dir/completion.txt" ] && [ ! -e "$run_dir/resumed" ] || no_work
   case "$(cat "$run_dir/phase.txt")" in
     queuing|queued|waiting-for-completion|queue-outcome-uncertain) ;;
     *) no_work ;;
   esac
+  # A killed finish can publish the decision before its timestamp. Replay
+  # only that immutable decision under the claim lock, never the work.
+  if [ -e "$run_dir/completion.txt" ]; then
+    IFS= read -r outcome < "$run_dir/completion.txt" || die 'unreadable completion'
+    case "$outcome" in
+      handled|failed|closed) ;;
+      *) die 'invalid completion' ;;
+    esac
+    [ ! -s "$run_dir/$outcome-at.txt" ] || no_work
+    if [ -f "$run_dir/resumed" ]; then claim=resumed; else claim=snapshot; fi
+    set -- ack "$outcome" "$run_dir"
+    if [ "$outcome" = handled ]; then
+      set -- "$@" "$(sed -n '2p' "$run_dir/completion.txt")" "$(sed -n '3p' "$run_dir/completion.txt")"
+    fi
+    CLODBALL_FINISH_CLAIM="$claim" "$0" "$@"
+    echo "Restored the missing $outcome receipt. Do not repeat the work."
+    no_work
+  fi
   [ -s "$run_dir/instructions.txt" ] || no_work
   IFS= read -r handoff < "$run_dir/handoff.txt" || die 'missing handoff'
   scripts=$(cd -- "$(dirname -- "$0")" && pwd -P)
+  show_claim() {
+    CLODBALL_BEGIN_CLAIM="$claim" "$scripts/clodball-codex" ack started "$run_dir"
+    cat "$run_dir/instructions.txt"
+    printf 'Snapshot: %s/%s\n' "$run_dir" "$claim"
+    launcher=$(shell_quote "$scripts/clodball-codex")
+    quoted_run=$(shell_quote "$run_dir")
+    printf 'Finish: %s finish %s %s\nFailure: %s finish %s %s failed\nStop or confirmed closure: %s finish %s %s closed\n' \
+      "$launcher" "$quoted_run" "$claim" "$launcher" "$quoted_run" "$claim" "$launcher" "$quoted_run" "$claim"
+    exit 0
+  }
+  # A retry in this thread must return the outstanding receipt commands.
+  # Never move the cursor or replace a snapshot on replay.
+  if [ -f "$run_dir/resumed" ]; then claim=resumed; fi
+  if [ -f "$run_dir/$claim" ]; then
+    echo 'Unfinished check. This thread owns the check. Complete it once.'
+    echo "Reconcile the saved snapshot with all later entries in $handoff, including replacements and confirmed closure. Verify background jobs and external actions. Skip completed work. If uncertain, ask the user before repeating anything."
+    echo 'Follow the ending rules. Otherwise use Finish even if all work was already done. Only the saved snapshot counts toward progress.'
+    show_claim
+  fi
+  if [ -f "$run_dir/superseded" ] || { [ "$claim" = snapshot ] && [ -s "$run_dir/started-at.txt" ]; }; then
+    die "unfinished check missing its snapshot in $run_dir. Report the loss and retry from the saved cursor with $(shell_quote "$scripts/clodball-codex") ack failed $(shell_quote "$run_dir")"
+  fi
   snapshot=$(mktemp "$run_dir/snapshot.XXXXXXXX")
   trap 'rm -f "$snapshot"' EXIT
   if ! perl -e 'alarm 5; exec @ARGV or die $!' "$scripts/clodball-append" --snapshot "$handoff" > "$snapshot"; then
     cat "$run_dir/instructions.txt" >&2
+    if [ -f "$run_dir/snapshot" ]; then
+      echo "clodball-codex: replacement snapshot failed (5 second limit). Retaining $run_dir/snapshot. Retry resume or run begin to recover it." >&2
+      exit 2
+    fi
     echo "clodball-codex: snapshot failed (5 second limit). Recording failure in $run_dir" >&2
     CLODBALL_BEGIN_CLAIM="$claim" "$scripts/clodball-codex" ack started "$run_dir"
     CLODBALL_FINISH_CLAIM=snapshot "$scripts/clodball-codex" ack failed "$run_dir"
     exit 2
   fi
   if ! ln "$snapshot" "$run_dir/$claim" 2>/dev/null; then
-    [ -f "$run_dir/$claim" ] && no_work
     die 'cannot publish snapshot'
   fi
   if [ "$claim" = resumed ]; then
+    : > "$run_dir/superseded"
+    rm -f "$run_dir/snapshot"
     echo 'Reconcile earlier replies, open requests and external evidence before resuming. Never repeat completed work. If uncertain, report the ambiguity and ask the user before acting.'
-  elif [ -s "$run_dir/started-at.txt" ]; then
-    rm -f "$run_dir/$claim"
-    no_work
   fi
-  CLODBALL_BEGIN_CLAIM="$claim" "$scripts/clodball-codex" ack started "$run_dir"
-  cat "$run_dir/instructions.txt"
-  printf 'Snapshot: %s/%s\n' "$run_dir" "$claim"
-  launcher=$(shell_quote "$scripts/clodball-codex")
-  quoted_run=$(shell_quote "$run_dir")
-  printf 'Finish: %s finish %s %s\nFailure: %s finish %s %s failed\nStop or confirmed closure: %s finish %s %s closed\n' \
-    "$launcher" "$quoted_run" "$claim" "$launcher" "$quoted_run" "$claim" "$launcher" "$quoted_run" "$claim"
-  exit 0
+  show_claim
 fi
 
 if [ "${1:-}" = finish ]; then
@@ -589,7 +621,7 @@ Before handling recovery, verify $launch_dir/recovery-run.txt still names $run_d
   printf '%s\n' "$instructions" > "$run_dir/instructions.txt"
   message="\$clodBall check: $check_kind in $handoff
 Run: $quoted_launcher begin $(shell_quote "$launch_dir")
-If there is no pending check, stop here. Otherwise follow the returned instructions. Do not restart the launcher.
+After interruption, rerun the command above. Follow the returned instructions for an unfinished check. Stop this callback only for an explicit no pending check result. Do not restart the launcher.
 If the owner exited, check for a stop or replacement. Otherwise finish the pending check before restarting."
   printf '%s\n' "$message" > "$run_dir/callback.txt"
 fi

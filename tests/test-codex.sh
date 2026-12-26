@@ -823,9 +823,22 @@ claim_errors() {
   "$launcher" begin "$state_dir" > "$case_dir/msg" 2> "$case_dir/warn" || fail 'dead owner hid snapshot instructions'
   grep -q 'launcher is not running' "$case_dir/warn" || fail 'dead owner not reported'
   grep -q '^Finish: ' "$case_dir/msg" || fail 'missing finish after interruption'
+  "$launcher" begin "$state_dir" > "$case_dir/replay" 2> "$case_dir/warn"
+  if grep -q 'launcher is waiting' "$case_dir/replay"; then fail 'reported a dead launcher as waiting'; fi
+  mv "$run/snapshot" "$case_dir/saved"
+  if "$launcher" begin "$state_dir" > "$case_dir/msg" 2>&1; then fail 'missing claim succeeded'; fi
+  grep -q 'ack failed' "$case_dir/msg" || fail 'missing claim left no failure command'
+  mv "$case_dir/saved" "$run/snapshot"
   echo requested > "$run/stall-reminder-requested-at.txt"
+  mv "$handoff" "$case_dir/hidden"
+  if "$launcher" resume "$run" > "$case_dir/msg" 2>&1; then fail 'replacement without handoff succeeded'; fi
+  [ -f "$run/snapshot" ] && [ ! -e "$run/completion.txt" ] || fail 'replacement failure lost the original claim'
+  mv "$case_dir/hidden" "$handoff"
   "$launcher" resume "$run/" > "$case_dir/msg" 2> "$case_dir/warn" || fail 'dead owner hid resume'
   grep -q '^Finish: ' "$case_dir/msg" || fail 'missing resumed finish'
+  rm "$run/resumed"
+  if "$launcher" begin "$state_dir" > "$case_dir/msg" 2>&1; then fail 'lost resume revived the original claim'; fi
+  grep -q 'ack failed' "$case_dir/msg" || fail 'missing resumed claim left no failure command'
   echo 'ok: dead owner preserves both claim instructions and invalid arguments fail clearly'
 }
 
@@ -938,9 +951,13 @@ case "$(wc -l < calls | tr -d ' ')" in
       echo 'legacy acknowledgement bypassed the resumed snapshot' >&2
       exit 3
     fi
-    sh -c "$cmd" | grep -q '^No pending check'
+    sh -c "$cmd" > retry
+    "$CODEX_TEST_LAUNCHER" begin "$CODEX_TEST_STATE" > recovered
+    cmp retry recovered
+    grep -q "^Unfinished check" recovered
+    grep -q "^Finish: .* resumed$" recovered
     printf '%s\n' "$cmd" > replay
-    sh -c "$(sed -n 's/^Finish: //p' resumed)"
+    sh -c "$(sed -n 's/^Finish: //p' recovered)"
     printf '\n## agy → cx: after resume — 2000-01-01T00:00:06Z\n\nBall: cx\n' >> "$CODEX_TEST_HANDOFF"
     ;;
   3)
@@ -1015,10 +1032,12 @@ case "$count" in
     sh -c "$begin" > "$CODEX_TEST_CASE/claim"
     cmp "$run/snapshot" "$CODEX_TEST_HANDOFF"
     cp "$run/snapshot" "$CODEX_TEST_CASE/recovered-snapshot"
-    sh -c "$begin" | grep -q '^No pending check'
-    finish=$(sed -n 's/^Finish: //p' "$CODEX_TEST_CASE/claim")
-    [ -n "$finish" ]
     printf '\n## agy → cx: arrived during recovery — 2000-01-01T00:00:03Z\n\nBall: cx\n' >> "$CODEX_TEST_HANDOFF"
+    sh -c "$begin" > "$CODEX_TEST_CASE/retry"
+    grep -q "^Unfinished check" "$CODEX_TEST_CASE/retry"
+    grep -qi reconcile "$CODEX_TEST_CASE/retry"
+    finish=$(sed -n 's/^Finish: //p' "$CODEX_TEST_CASE/retry")
+    [ -n "$finish" ]
     printf 'handled\n' >> "$CODEX_TEST_CASE/recovered-work"
     sh -c "$finish"
     [ ! -e "$run/snapshot" ]
@@ -1154,7 +1173,8 @@ persistent_receipt() {
   if PATH="$case_dir/bin:$PATH" "$launcher" ack closed "$run_dir"; then fail 'failed receipt reported success'; fi
   sleep 1.3
   kill -0 "$persistent_pid" 2>/dev/null || fail 'launcher acted on an incomplete closure receipt'
-  "$launcher" ack closed "$run_dir"
+  "$launcher" begin "$state_dir" > "$case_dir/repaired"
+  [ -s "$run_dir/closed-at.txt" ] || fail 'begin left an incomplete closure receipt'
   attempt=0
   while kill -0 "$persistent_pid" 2>/dev/null; do
     attempt=$((attempt + 1))
