@@ -23,7 +23,7 @@ and switch to persistent mode at the next launch. Never overlap launchers.
 
 Run the initial check. Keep the complete line count and checksum from the
 same locked snapshot as described in [the skill](../SKILL.md#the-watcher).
-If the collaboration stays open, start the launcher once. For example,
+Start the launcher once, even if the last goal is closed. For example,
 with a dedicated session name in `session` and `codex` on PATH, run
 
 ```sh
@@ -32,6 +32,7 @@ window=$(tmux new-session -d -P -F '#{window_id}' -s "$session" -n handoff \
   env "PATH=$PATH" "CODEX_HOME=${CODEX_HOME:-$HOME/.codex}" \
   "CLODBALL_ACK_TIMEOUT=${CLODBALL_ACK_TIMEOUT:-300}" \
   "CLODBALL_STALL_MINUTES=${CLODBALL_STALL_MINUTES:-25}" \
+  "CLODBALL_SNAPSHOT_TIMEOUT=${CLODBALL_SNAPSHOT_TIMEOUT:-30}" \
   "CLODBALL_BASELINE=$baseline" \
   "$skill_dir/scripts/clodball-codex" --persistent \
   "$thread_uuid" "$handoff" "$last_read_line" "$state_dir") || exit 1
@@ -50,7 +51,7 @@ snapshot and records the start. After context loss, use
 An **Unfinished check** returns the same snapshot and completion commands,
 including those of a resumed check. Compare it with all later entries,
 including replacements and confirmed closure. Check background jobs and
-verify external actions. Follow the ending rules first. Do only the
+verify external actions. Check first for a user stop or a passed window. Do only the
 remaining work. Use Finish even if the work was already complete. Never
 count later entries as part of this snapshot.
 
@@ -69,8 +70,9 @@ open requests. Use one command from the same result.
 - **Failure** if the check fails. Report the cause. The launcher retries a
   failure or unchanged position after 30 seconds. Three consecutive checks
   without progress stop it at `retry-limit`.
-- **Stop** for a user stop, confirmed closure or expired window. Verify exit
-  and report the stop. Outside a callback stop only the verified owned window.
+- **Stop** only for a user stop or expired window. Verify exit and report the
+  stop. Outside a callback stop only the verified owned window. A confirmed
+  closure is not a stop: use Finish, so the launcher keeps watching.
 
 Never substitute another run in a completion command. On an error inspect
 `current-run.txt` and the original run's `completion.txt` and matching
@@ -80,13 +82,13 @@ printed commands. Follow the resume procedure below. If a completion lacks its t
 from the saved decision. If a replacement snapshot fails, retry `resume`
 or recover the original with `begin`. A failed initial snapshot
 reports the wake instructions and records a failed check. Snapshot reads have a
-five-second limit. Reminder submissions allow 30 seconds by default. Set
+[30-second limit](stall-and-recovery.md#slow-snapshot-reads). Reminder submissions allow 30 seconds by default. Set
 `CLODBALL_REMINDER_TIMEOUT` in seconds to change the submission limit.
 
 ## Resume after interruption
 
 If an acknowledgement reports that the launcher exited, the receipt is
-still saved. Check for a user stop, closure or a replacement launcher
+still saved. Check for a user stop, a passed window or a replacement launcher
 before resuming. If a queued check is still pending,
 finish that check first. For a handled run, `completion.txt` contains
 `handled`, the line count and the checksum on separate lines. The launcher

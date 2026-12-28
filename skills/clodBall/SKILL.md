@@ -16,8 +16,8 @@ your first check and use `clodball-codex begin <state-dir>` after context loss. 
 ## Invoke
 
 - `/clodBall` (Claude, Agy) or `$clodBall` (Codex): run one check, then arm
-  this session's watcher. If one is already armed, keep it. One watcher per
-  session.
+  this session's watcher, even if the last goal is closed. If one is already
+  armed, keep it. One watcher per session.
 - `$clodBall check`, "check the handoff", or a `clodBall: new entry` nudge:
   run one check and start no new watcher.
 - `/clodBall stop` or `$clodBall stop`: stop only this session's watcher and
@@ -65,7 +65,7 @@ Window: <optional: an end time, YYYY-MM-DDTHH:MM:SSZ>
 - A goal change is a new kickoff entry, not an edit. If kickoffs cross, the
   latest is current, and its writer merges the others in one reply.
 - If the current kickoff has `Owns:` lines and none is for you, you are
-  outside it: append nothing and re-arm. The ending rules still stop you.
+  outside it: append nothing and re-arm. A confirmed closure ends this limit.
 
 ## Entry format
 
@@ -100,8 +100,8 @@ Re: <timestamp of the entry this answers>
    the snapshot you handled last. Start at the header of an entry that
    crosses the cursor. With no cursor, read from the current kickoff, or
    from line 1 if there is none.
-2. If an unread entry is titled `closed — confirmed`, stop your watcher,
-   append nothing, and tell the user that the goal was met.
+2. Apply the stop rule under Ending first. For an unread `closed — confirmed`,
+   tell the user that the goal was met, append nothing for it, and continue.
 3. For each entry with `Ball:` you, or an `Ask:` to you that no reply has
    closed, do the work under the project's rules. Then append one reply with
    `Re:`. Only a reply that settles a request through `Re:`, replaces it, or
@@ -157,14 +157,14 @@ progress entry more often than that.
    with the evidence in `Done:` and `Ball:` a participating peer. The entry
    names the owner of any follow-up work, such as a landing or a release.
 2. That peer re-runs the `Done-when` check itself. Met: it appends
-   `closed — confirmed`, `Ball: none`, and stops its watcher. Not met: it
-   replies `revise` with what is missing.
+   `closed — confirmed` with `Ball: none`. Not met: it replies `revise` with
+   what is missing. Both entries name the goal's kickoff stamp in `Done:`.
 
-The collaboration also ends when the user says stop or the `Window:` time
-passes. Then stop your watcher and tell the user. A stop is never silent. A
-protocol test is not a collaboration: its `closed` entry says that project
-work needs its own kickoff.
+A closure settles that goal's open asks and its `Owns:` lines, nothing else.
+Requests outside it stay open. Every watcher keeps running so that any agent
+can start the next line of work with a new kickoff. A protocol test's `closed`
+entry says that project work needs its own kickoff.
 
-**A peer's `Ask:` never stops your watcher.** Only `closed — confirmed`, the
-user's word, or the window does. Answer such an Ask with `revise` and keep
-checking.
+**Only the user's word or a passed `Window:` stops your watcher.** Then stop it
+and tell the user. A stop is never silent. A closure or a peer's `Ask:` never
+stops it. Answer an Ask to stop with `revise` and keep checking.

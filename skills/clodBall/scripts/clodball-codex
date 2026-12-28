@@ -69,6 +69,10 @@ if [ -n "$lock_dir" ] && [ -f "$lock_dir/current-run.txt" ] && [ -z "${CLODBALL_
   ' "$lock_dir/claim.lock" "$0" "$@"
 fi
 
+snapshot_limit() {
+  case "$1" in *[!0-9]*|??????????*) echo 30 ;; *[1-9]*) echo "$1" ;; *) echo 30 ;; esac
+}
+
 if [ "${1:-}" = begin ] || [ "${1:-}" = resume ]; then
   [ "$#" -eq 2 ] || die 'supply begin and the state directory or resume and the run directory'
   set -- "$1" "${2%/}"
@@ -118,7 +122,7 @@ if [ "${1:-}" = begin ] || [ "${1:-}" = resume ]; then
     printf 'Snapshot: %s/%s\n' "$run_dir" "$claim"
     launcher=$(shell_quote "$scripts/clodball-codex")
     quoted_run=$(shell_quote "$run_dir")
-    printf 'Finish: %s finish %s %s\nFailure: %s finish %s %s failed\nStop or confirmed closure: %s finish %s %s closed\n' \
+    printf 'Stop for user request or expired window: %s finish %s %s closed\nFinish: %s finish %s %s\nFailure: %s finish %s %s failed\n' \
       "$launcher" "$quoted_run" "$claim" "$launcher" "$quoted_run" "$claim" "$launcher" "$quoted_run" "$claim"
     exit 0
   }
@@ -128,7 +132,7 @@ if [ "${1:-}" = begin ] || [ "${1:-}" = resume ]; then
   if [ -f "$run_dir/$claim" ]; then
     echo 'Unfinished check. This thread owns the check. Complete it once.'
     echo "Reconcile the saved snapshot with all later entries in $handoff, including replacements and confirmed closure. Verify background jobs and external actions. Skip completed work. If uncertain, ask the user before repeating anything."
-    echo 'Follow the ending rules. Otherwise use Finish even if all work was already done. Only the saved snapshot counts toward progress.'
+    echo 'Use Stop if the user asked to stop or the window expired. Otherwise use Finish even if all work was already done, including confirmed goal closure. Only the saved snapshot counts toward progress.'
     show_claim
   fi
   if [ -f "$run_dir/superseded" ] || { [ "$claim" = snapshot ] && [ -s "$run_dir/started-at.txt" ]; }; then
@@ -136,13 +140,19 @@ if [ "${1:-}" = begin ] || [ "${1:-}" = resume ]; then
   fi
   snapshot=$(mktemp "$run_dir/snapshot.XXXXXXXX")
   trap 'rm -f "$snapshot"' EXIT
-  if ! perl -e 'alarm 5; exec @ARGV or die $!' "$scripts/clodball-append" --snapshot "$handoff" > "$snapshot"; then
+  timeout=${CLODBALL_SNAPSHOT_TIMEOUT:-30}
+  # Older runs have no saved limit.
+  if [ -f "$run_dir/snapshot-timeout.txt" ]; then
+    IFS= read -r timeout < "$run_dir/snapshot-timeout.txt" || die "cannot read snapshot limit"
+  fi
+  timeout=$(snapshot_limit "$timeout")
+  if ! perl -e '$SIG{ALRM} = "DEFAULT"; alarm shift; exec @ARGV or die $!' "$timeout" "$scripts/clodball-append" --snapshot "$handoff" > "$snapshot"; then
     cat "$run_dir/instructions.txt" >&2
     if [ -f "$run_dir/snapshot" ]; then
-      echo "clodball-codex: replacement snapshot failed (5 second limit). Retaining $run_dir/snapshot. Retry resume or run begin to recover it." >&2
+      echo "clodball-codex: replacement snapshot failed ($timeout second limit). Retaining $run_dir/snapshot. Retry resume or run begin to recover it." >&2
       exit 2
     fi
-    echo "clodball-codex: snapshot failed (5 second limit). Recording failure in $run_dir" >&2
+    echo "clodball-codex: snapshot failed ($timeout second limit). Recording failure in $run_dir" >&2
     CLODBALL_BEGIN_CLAIM="$claim" "$scripts/clodball-codex" ack started "$run_dir"
     CLODBALL_FINISH_CLAIM=snapshot "$scripts/clodball-codex" ack failed "$run_dir"
     exit 2
@@ -392,7 +402,7 @@ If there is no pending check, do nothing."
     case "$completion" in
       closed)
         publish_phase "$persistent_run" closed
-        echo 'clodball-codex: collaboration closed' >&2
+        echo 'clodball-codex: watcher stopped' >&2
         exit 0
         ;;
       handled)
@@ -599,11 +609,12 @@ Report the watcher failure to the user and inspect $state_dir/wake.out and $stat
 Read a new snapshot. If the snapshot is shorter than the saved cursor, reconcile requests from the current kickoff, or the beginning if there is no kickoff.
 If reading or handling the snapshot fails, retain the saved cursor $cursor and leave handled absent.
 After successfully handling the snapshot, save its complete line count as the cursor, then run: $quoted_launcher ack handled $quoted_run
-Re-arm only after the fault is resolved and the collaboration remains active, using the successfully handled snapshot cursor. If the fault persists, report it and use the documented fallback. A user stop or confirmed closure ends recovery."
+Re-arm only after the fault is resolved, using the successfully handled snapshot cursor. If the fault persists, report it and use the documented fallback. A user stop or expired window ends monitoring. Otherwise keep watching after confirmed goal closure."
 fi
 if [ "$persistent" = 1 ]; then
   printf '%s\n' "$handoff" > "$run_dir/handoff.txt"
-  instructions="$check_kind. The saved cursor is $cursor. Handle the complete lines in the snapshot. Use the printed Finish command on success."
+  snapshot_limit "${CLODBALL_SNAPSHOT_TIMEOUT:-30}" > "$run_dir/snapshot-timeout.txt"
+  instructions="$check_kind. The saved cursor is $cursor. Use Stop if the user asked to stop or the window expired. Otherwise use Finish after handling the complete lines, including confirmed goal closure. Keep watching for the next kickoff."
   if [ "$prior_repeats" = 2 ]; then
     instructions="$instructions
 Two checks made no progress. If this check fails or returns the same position again, report the retry limit to the user. The launcher will stop to prevent duplicate checks."

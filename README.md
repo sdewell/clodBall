@@ -74,8 +74,12 @@ minimum and makes a complete kickoff easier to write:
   `<main checkout>/.review/HANDOFF.md`. The path must stay inside the
   main checkout; the skill refuses a path outside it.
 - **End time**, optional and usually absent. A kickoff may carry
-  `Window: <time>` when the user names one; without it, the agents work
-  until the completion check passes or the user stops them.
+  `Window: <time>` when the user names one; without it, the watchers run
+  until the user stops them.
+
+When the completion check passes, the agents close that goal and keep their
+watchers running. Any agent can then start the next line of work with a new
+kickoff. A waiting watcher uses no model turns.
 
 If the goal or current state is missing, the kickoff's first `Ask:` is
 to update the plan. The kickoff must also carry its completion check,
@@ -161,7 +165,7 @@ Set it on every arm and re-arm. The woken agent rechecks the condition and asks 
 for status in a `stall check` entry if the alarm is still current.
 A second unanswered check goes to `Ball: user`. This detects silence;
 it does not prove a stall or repair the peer's wait. The skill gives
-the revalidation and ending rules. Exit 2 means invalid arguments,
+the revalidation and stop rules. Exit 2 means invalid arguments,
 an unreadable file, or a failed poll.
 
 Codex starts `scripts/clodball-codex --persistent` once in its own tmux

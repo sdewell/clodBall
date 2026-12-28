@@ -14,8 +14,8 @@ order:
 
 Compute `CLODBALL_BASELINE` over the `last_read_line` complete lines of the handled snapshot (`if [ "$last_read_line" -eq 0 ]; then cksum < /dev/null; else head -n "$last_read_line" "$snapshot" | cksum; fi`) so an unterminated final line never triggers a false rewrite wake. Older callers without `CLODBALL_BASELINE` get rewrite detection from watcher startup.
 
-A protocol test (one exchange, one quiet check, one stop) ends with every
-watcher stopped.
+A protocol test (one exchange, one quiet check, one closure) leaves every
+watcher armed.
 
 ## A rewrite or malformed entry wake
 
@@ -54,7 +54,7 @@ it has no passer, and every other agent can wake. When the kickoff has
 `Owns:` lines, an agent that they do not list gets no stall wake.
 
 1. Handle the snapshot as usual, including any requests for you. Apply
-   the ending rules first.
+   the stop rules (the user's word or a passed `Window:`) first.
 2. Verify on the current handoff that a peer holds the ball, that you
    passed it or nobody did, and that the file is still older than the
    limit on the wake line (`(limit N minutes)`). If any condition fails,
@@ -108,6 +108,18 @@ the last handled cursor. Correct the fault before re-arming. If the file is now 
 The watcher exits 2 for invalid arguments, an unreadable file, or a failed poll.
 If the watcher cannot run in Claude, use `/loop 3m /clodBall`. Each tick
 uses a model turn.
+
+## Slow snapshot reads
+
+A busy machine or a held file lock can delay a read. The watcher allows 30
+seconds for each snapshot. After a timeout it keeps its cursor, prints one
+line to stderr, and tries again after one interval. That line is not a wake, so
+take no action. Five consecutive timeouts stop the watcher with exit 2. Then
+check the machine's load and look for a process that holds the lock before you
+re-arm. A successful read clears the count.
+
+Set `CLODBALL_SNAPSHOT_TIMEOUT` on each arm and re-arm to change the limit. It
+takes positive whole seconds, up to nine digits. Any other value means 30.
 
 ## A lost cursor
 

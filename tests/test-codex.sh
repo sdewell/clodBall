@@ -774,7 +774,7 @@ if [ "$(wc -l < "$CODEX_TEST_CASE/calls" | tr -d '[:space:]')" -eq 1 ]; then
   printf '\n## agy → cx: appended during handling — 2000-01-01T00:00:02Z\n\nBall: cx\n' >> "$CODEX_TEST_HANDOFF"
   sh -c "$(sed -n 's/^Finish: //p' "$CODEX_TEST_CASE/claim")"
 else
-  sh -c "$(sed -n 's/^Stop or confirmed closure: //p' "$CODEX_TEST_CASE/claim")"
+  sh -c "$(sed -n 's/^Stop for user request or expired window: //p' "$CODEX_TEST_CASE/claim")"
 fi
 printf 'Queued message %s for thread %s.\n' "$CODEX_TEST_MESSAGE_ID" "$CODEX_TEST_THREAD"
 SH
@@ -803,7 +803,63 @@ SH
   grep -Fq "The saved cursor is $n." "$(cat "$state_dir/current-run.txt")/instructions.txt" || fail 'second callback reused initial cursor'
   printf '%s\n%s\n' "$n" "$(cksum < "$case_dir/snapshot")" > "$case_dir/expected"
   cmp "$case_dir/expected" "$state_dir/checkpoint.txt" || fail 'wrong snapshot checkpoint'
-  echo 'ok: one persistent launcher handles two real wakes, preserves an append during handling, and stops on closure'
+  echo 'ok: one persistent launcher handles two real wakes, preserves an append during handling, and stops on an explicit stop'
+}
+
+persistent_goals() {
+  fixture persistent-goals
+  printf '\n## claude → cx: closed — confirmed — 2000-01-01T00:00:01Z\n\nDone: goal verified\nAsk: none\nBall: none\n' >> "$handoff"
+  export CODEX_TEST_HANDOFF="$handoff"
+  cat > "$case_dir/bin/sleep" <<'SH'
+#!/bin/sh
+set -eu
+if [ "$1" = 30 ] && [ -f "$CODEX_TEST_CASE/goal-finished" ] && [ ! -f "$CODEX_TEST_CASE/next-kickoff" ]; then
+  [ "$(wc -l < "$CODEX_TEST_CASE/calls")" -eq 1 ]
+  : > "$CODEX_TEST_CASE/next-kickoff"
+  printf '\n## agy → claude: kickoff — 2000-01-01T00:00:02Z\n\nGoal: next goal\nDone-when: reviewed\nOwns: cx — review\nOwns: agy — implementation\nAsk: Cx, review the next goal\nBall: cx\n' >> "$CODEX_TEST_HANDOFF"
+fi
+exec /bin/sleep 0.02
+SH
+  cat > "$case_dir/bin/codex" <<'SH'
+#!/bin/sh
+set -eu
+printf 'call\n' >> "$CODEX_TEST_CASE/calls"
+"$CODEX_TEST_LAUNCHER" begin "$CODEX_TEST_STATE" > "$CODEX_TEST_CASE/claim"
+case "$(wc -l < "$CODEX_TEST_CASE/calls" | tr -d '[:space:]')" in
+  1)
+    grep -q 'Use Stop.*Otherwise use Finish.*confirmed goal closure' "$CODEX_TEST_CASE/claim"
+    if grep -q '^Stop or confirmed closure:' "$CODEX_TEST_CASE/claim"; then exit 3; fi
+    cp "$(sed -n 's/^Snapshot: //p' "$CODEX_TEST_CASE/claim")" "$CODEX_TEST_CASE/closed-snapshot"
+    sh -c "$(sed -n 's/^Finish: //p' "$CODEX_TEST_CASE/claim")"
+    : > "$CODEX_TEST_CASE/goal-finished"
+    ;;
+  2)
+    grep -q 'Goal: next goal' "$(sed -n 's/^Snapshot: //p' "$CODEX_TEST_CASE/claim")"
+    stop=$(sed -n 's/^Stop for user request or expired window: //p' "$CODEX_TEST_CASE/claim")
+    [ -n "$stop" ]
+    sh -c "$stop"
+    ;;
+  *) exit 4 ;;
+esac
+printf 'Queued message %s for thread %s.\n' "$CODEX_TEST_MESSAGE_ID" "$CODEX_TEST_THREAD"
+SH
+  PATH="$case_dir/bin:$PATH" "$launcher" --persistent "$thread" "$handoff" "$cursor" "$state_dir" > "$case_dir/stdout" 2> "$case_dir/stderr" &
+  persistent_pid=$!
+  background_pids=$persistent_pid
+  attempt=0
+  while kill -0 "$persistent_pid" 2>/dev/null && [ "$attempt" -lt 100 ]; do
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+  if kill -0 "$persistent_pid" 2>/dev/null; then fail "goal closure did not leave a responsive watcher: $(cat "$case_dir/stderr")"; fi
+  wait "$persistent_pid" || fail "goal closure workflow failed: $(cat "$case_dir/stderr")"
+  background_pids=
+  [ "$(wc -l < "$case_dir/calls")" -eq 2 ] || fail 'closure replayed or missed the next kickoff'
+  [ "$(find "$state_dir/runs" -type d -name 'run.*' | wc -l | tr -d '[:space:]')" -eq 2 ] || fail 'next goal reused the closure run'
+  printf '%s\n%s\n' "$(wc -l < "$case_dir/closed-snapshot" | tr -d '[:space:]')" "$(cksum < "$case_dir/closed-snapshot")" > "$case_dir/expected-checkpoint"
+  cmp "$case_dir/expected-checkpoint" "$state_dir/checkpoint.txt" || fail 'closure lost its checkpoint'
+  [ "$(cat "$state_dir/phase.txt")" = closed ] || fail 'explicit stop did not end monitoring'
+  echo 'ok: confirmed goal closure keeps polling without replay and the next kickoff wakes once before explicit stop'
 }
 
 claim_errors() {
@@ -843,6 +899,37 @@ claim_errors() {
 }
 
 snapshot_failure() {
+  fixture snapshot-timeout
+  ready
+  CLODBALL_PERSISTENT_RUN=1 CLODBALL_SNAPSHOT_TIMEOUT=1 run_launcher
+  run=$(cat "$state_dir/current-run.txt")
+  # The callback runs in another shell. Hold the lock past the launcher's
+  # limit, but release it even if the callback has no working timer.
+  perl -MFcntl=:flock -e '
+    open my $file, "+<", $ARGV[0] or die $!;
+    flock($file, LOCK_EX) or die $!;
+    open my $ready, ">", $ARGV[1] or die $!;
+    print {$ready} "locked\n";
+    close $ready or die $!;
+    sleep 5;
+  ' "$handoff" "$case_dir/locked" &
+  background_pids=$!
+  attempts=0
+  while [ ! -s "$case_dir/locked" ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 30 ] || fail 'writer did not acquire lock'
+    sleep 0.1
+  done
+  if (trap '' ALRM; unset CLODBALL_SNAPSHOT_TIMEOUT; "$launcher" begin "$state_dir") > "$case_dir/msg" 2>&1; then
+    fail 'callback outwaited the launcher snapshot limit'
+  fi
+  grep -q '1 second limit' "$case_dir/msg" || fail 'callback lost the launcher snapshot limit'
+  [ "$(cat "$run/completion.txt")" = failed ] || fail 'timeout stranded the check'
+  kill "$background_pids"
+  wait "$background_pids" 2>/dev/null || :
+  background_pids=
+  echo 'ok: a separate callback respects the launcher snapshot limit under lock'
+
   fixture snapshot-failure
   ready
   run_launcher
@@ -851,8 +938,9 @@ snapshot_failure() {
   printf '%s\n' "$handoff" > "$run/handoff.txt"
   echo "$$" > "$run/persistent.txt"
   rm "$handoff"
-  if "$launcher" begin "$state_dir" > "$case_dir/msg" 2>&1; then fail 'missing snapshot succeeded'; fi
+  if CLODBALL_SNAPSHOT_TIMEOUT=3 "$launcher" begin "$state_dir" > "$case_dir/msg" 2>&1; then fail 'missing snapshot succeeded'; fi
   grep -q 'Report diagnostics' "$case_dir/msg" || fail 'missing snapshot hid recovery instructions'
+  grep -q "3 second limit" "$case_dir/msg" || fail "snapshot ignored timeout setting"
   [ "$(cat "$run/completion.txt")" = failed ] || fail 'failed snapshot stranded the check'
   [ -s "$run/failed-at.txt" ] || fail 'failed snapshot missing timestamp'
   echo 'ok: unreadable snapshot reports recovery and releases the owner without advancing'
@@ -885,7 +973,7 @@ SH
   done
   if [ "${1:-}" = hung ]; then
     "$launcher" begin "$state_dir" > "$case_dir/claim"
-    sh -c "$(sed -n 's/^Stop or confirmed closure: //p' "$case_dir/claim")"
+    sh -c "$(sed -n 's/^Stop for user request or expired window: //p' "$case_dir/claim")"
     attempt=0
     while kill -0 "$background_pids" 2>/dev/null; do
       attempt=$((attempt + 1))
@@ -963,7 +1051,7 @@ case "$(wc -l < calls | tr -d ' ')" in
   3)
     sh -c "$(cat replay)" | grep -q '^No pending check'
     sh -c "$cmd" > last
-    sh -c "$(sed -n 's/^Stop or confirmed closure: //p' last)"
+    sh -c "$(sed -n 's/^Stop for user request or expired window: //p' last)"
     ;;
   *) exit 4 ;;
 esac
@@ -1046,7 +1134,7 @@ case "$count" in
   4)
     [ "$run" != "$(cat "$CODEX_TEST_CASE/run-2")" ]
     "$CODEX_TEST_LAUNCHER" begin "$CODEX_TEST_STATE" > "$CODEX_TEST_CASE/last"
-    sh -c "$(sed -n 's/^Stop or confirmed closure: //p' "$CODEX_TEST_CASE/last")"
+    sh -c "$(sed -n 's/^Stop for user request or expired window: //p' "$CODEX_TEST_CASE/last")"
     ;;
   *) echo 'unexpected repeated recovery' >&2; exit 2 ;;
 esac
@@ -1355,6 +1443,7 @@ invalid_rearm() {
 
 case "${1:-all}" in
   persistent) persistent ;;
+  persistent-goals) persistent_goals ;;
   claim-errors) claim_errors ;;
   snapshot-failure) snapshot_failure ;;
   hung-reminder) persistent_reminder_stop hung ;;
@@ -1392,6 +1481,6 @@ case "${1:-all}" in
   uppercase-thread) uppercase_thread ;;
   unexpected-poll) unexpected_poll ;;
   invalid-rearm) invalid_rearm ;;
-  all) persistent_reminder_stop hung; claim_errors; snapshot_failure; persistent_reminder_stop; persistent_interrupted; persistent_abandoned; persistent_repeat; persistent_uncertain; persistent; persistent_cancel; persistent_failed; persistent_receipt; persistent_wait; success; live_update; stall_wake; watcher_failure; watcher_receipt; rewrite_wake; malformed_wake; diagnostic_receipts; recovery_dedup; recovery_queue; cancellation; unexpected_kill; recovery_health; watchdog_cancellation; queue_failure; queue_receipt; state_reuse; acknowledgements; uncertain_acknowledgements; watchdog; tmux_rearm; invalid_thread; uppercase_thread; unexpected_poll; invalid_rearm ;;
+  all) persistent_goals; persistent_reminder_stop hung; claim_errors; snapshot_failure; persistent_reminder_stop; persistent_interrupted; persistent_abandoned; persistent_repeat; persistent_uncertain; persistent; persistent_cancel; persistent_failed; persistent_receipt; persistent_wait; success; live_update; stall_wake; watcher_failure; watcher_receipt; rewrite_wake; malformed_wake; diagnostic_receipts; recovery_dedup; recovery_queue; cancellation; unexpected_kill; recovery_health; watchdog_cancellation; queue_failure; queue_receipt; state_reuse; acknowledgements; uncertain_acknowledgements; watchdog; tmux_rearm; invalid_thread; uppercase_thread; unexpected_poll; invalid_rearm ;;
   *) fail "unknown test: $1" ;;
 esac

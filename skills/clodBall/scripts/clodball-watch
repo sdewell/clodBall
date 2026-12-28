@@ -229,6 +229,8 @@ stalled() {
       } else if ($0 ~ /^## (claude|cx|agy) → [^ ]+: closed — confirmed( — [^ ]+)?[[:space:]]*$/) {
         holder = ""
         passer = ""
+        has_owns = 0
+        owns = " "
         is_close = 1
       }
     }
@@ -254,29 +256,53 @@ stalled() {
   ' "$snapshot"
 }
 
+wait_interval() {
+  sleep "$interval" &
+  sleep_pid=$!
+  if wait "$sleep_pid"; then
+    :
+  else
+    status=$?
+    echo "clodball-watch: sleep failed with exit $status at interval $interval seconds; stopping watcher for $file" >&2
+    exit 2
+  fi
+  sleep_pid=
+}
+
+timeout=${CLODBALL_SNAPSHOT_TIMEOUT:-30}
+case "$timeout" in *[!0-9]*|??????????*) timeout=30 ;; *[1-9]*) ;; *) timeout=30 ;; esac
+timeouts=0
 # Parse the wake and exit together with the loop. A shell that reads more
 # script after a long wait could otherwise execute part of an in-place edit.
 {
 while :; do
   # Keep the wait interruptible and bound a lock held by a stuck writer.
   # The alarm survives exec, so the one owned child is the actual helper.
-  perl -e 'alarm 5; exec @ARGV or die "cannot run snapshot helper: $!\n"' \
-    "$helper" --snapshot "$file" > "$snapshot" &
+  perl -e '$SIG{ALRM} = "DEFAULT"; alarm shift; exec @ARGV or die "cannot run snapshot helper: $!\n"' \
+    "$timeout" "$helper" --snapshot "$file" > "$snapshot" &
   snapshot_pid=$!
-  if wait "$snapshot_pid"; then
+  # Suppress the shell signal notice with its changing PID. Keep helper stderr.
+  if wait "$snapshot_pid" 2>/dev/null; then
     snapshot_status=0
   else
     snapshot_status=$?
   fi
   snapshot_pid=
   if [ "$snapshot_status" -eq 142 ]; then
-    echo "clodball-watch: snapshot timed out after 5 seconds for $file; stopping watcher" >&2
-    exit 2
+    timeouts=$((timeouts + 1))
+    if [ "$timeouts" -ge 5 ]; then
+      echo "clodball-watch: 5 consecutive timeouts reading $file ($timeout second limit); stopping watcher" >&2
+      exit 2
+    fi
+    echo "clodball-watch: snapshot timed out after $timeout seconds for $file; retrying in $interval seconds" >&2
+    wait_interval
+    continue
   fi
   if [ "$snapshot_status" -ne 0 ]; then
     echo "clodball-watch: cannot snapshot $file at last-read-line $cursor" >&2
     exit 2
   fi
+  timeouts=0
   if [ "$cursor" -eq 0 ]; then
     : > "$prefix"
   elif ! head -n "$cursor" "$snapshot" > "$prefix"; then
@@ -323,16 +349,7 @@ while :; do
     echo "clodball-watch: cannot poll $file for a stall" >&2
     exit 2
   fi
-  sleep "$interval" &
-  sleep_pid=$!
-  if wait "$sleep_pid"; then
-    :
-  else
-    status=$?
-    echo "clodball-watch: sleep failed with exit $status at interval $interval seconds; stopping watcher for $file" >&2
-    exit 2
-  fi
-  sleep_pid=
+  wait_interval
   if [ -n "$ready_file" ]; then
     if ! printf '%s\n' "$$" > "$ready_file"; then
       echo "clodball-watch: cannot record completed polling interval in $ready_file; stopping watcher" >&2

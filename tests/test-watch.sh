@@ -369,7 +369,10 @@ stall_excluded() {
   pid=
   start cx
   wake 'listed peer did not receive no-passer stall wake' cx "clodball: stall suspected for cx in $f (limit 25 minutes)"
-  echo 'ok: an excluded agent receives no stall wake while listed peers still wake'
+  stall_file '\n## claude → cx: kickoff — 2026-01-01T00:02Z\nOwns: claude — a\nOwns: cx — b\nBall: claude\n\n## cx → claude: closed — confirmed — 2026-01-01T00:03Z\nBall: none\n\n## agy → cx: request — 2026-01-01T00:04Z\nBall: cx\n'
+  start agy
+  wake 'closed owners hid a later stall from the passer' agy "clodball: stall suspected for agy in $f (limit 25 minutes)"
+  echo 'ok: kickoff exclusions apply only until confirmed closure'
 }
 
 stall() {
@@ -687,7 +690,7 @@ lock_wait() {
     open my $ready, ">", $ARGV[1] or die $!;
     print {$ready} "locked\n";
     close $ready or die $!;
-    sleep 20;
+    sleep 35;
   ' "$f" "$tmp/locked" &
   locker=$!
   children=$locker
@@ -713,13 +716,16 @@ lock_wait() {
   [ "$result" -eq 143 ] || { echo "FAIL: blocked watcher cancellation exited $result"; exit 1; }
   [ -z "$(find "$tmp/snapshots" -type f -print)" ] || { echo 'FAIL: cancelled snapshot left temporary files'; exit 1; }
 
-  TMPDIR="$tmp/snapshots" start claude 2> "$tmp/lock-error"
+  trap "" ALRM
+  CLODBALL_SNAPSHOT_TIMEOUT=1 TMPDIR="$tmp/snapshots" start claude 2> "$tmp/lock-error"
+  trap - ALRM
   attempts=0
-  while kill -0 "$pid" 2>/dev/null && [ "$attempts" -lt 7 ]; do
+  while kill -0 "$pid" 2>/dev/null && [ "$attempts" -lt 15 ]; do
     sleep 1
     attempts=$((attempts + 1))
   done
   if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || :
     kill "$locker"; wait "$locker" || :; children=
     wait "$pid" || :; pid=
     echo 'FAIL: snapshot lock wait was unbounded'
@@ -728,12 +734,18 @@ lock_wait() {
   if wait "$pid"; then result=0; else result=$?; fi
   pid=
   [ "$result" -eq 2 ] || { echo "FAIL: snapshot lock timeout exited $result"; exit 1; }
-  grep -q 'snapshot timed out after 5 seconds' "$tmp/lock-error" || { echo 'FAIL: snapshot timeout omitted its limit'; exit 1; }
+  [ "$(wc -l < "$tmp/lock-error")" -eq 5 ] || { cat "$tmp/lock-error"; echo 'FAIL: expected one diagnostic per timeout'; exit 1; }
+  grep -q '5 consecutive timeouts.*1 second.*stopping watcher' "$tmp/lock-error" || { echo 'FAIL: snapshot timeout omitted its limit'; exit 1; }
   [ -z "$(find "$tmp/snapshots" -type f -print)" ] || { echo 'FAIL: timed-out snapshot left temporary files'; exit 1; }
-  kill "$locker"; wait "$locker" || :; children=
-
+  CLODBALL_SNAPSHOT_TIMEOUT=1 start claude 2> "$tmp/retry"
+  attempts=0
+  while [ ! -s "$tmp/retry" ] && [ "$attempts" -lt 7 ]; do
+    sleep 1
+    attempts=$((attempts + 1))
+  done
+  grep -q 'retrying' "$tmp/retry" || { echo 'FAIL: watcher did not retry'; exit 1; }
   printf '\n## cx → claude: review — 2026-01-01T00:10Z\nAsk: inspect\nBall: claude\n' >> "$f"
-  start claude
+  kill "$locker"; wait "$locker" || :; children=
   wake 'a released snapshot lock did not permit a normal wake' claude
   echo 'ok: blocked snapshots cancel promptly, time out with the limit, clean up, and permit later checks'
 }
